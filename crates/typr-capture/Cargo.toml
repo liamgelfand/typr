@@ -12,3 +12,4 @@ parking_lot = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 active-win-pos-rs = "0.8"
+sha2 = "0.10"

@@ -4733,6 +4733,7 @@ dependencies = [
  "parking_lot",
  "rdev",
  "serde",
+ "sha2",
  "thiserror 2.0.18",
  "tracing",
  "typr-analytics",
