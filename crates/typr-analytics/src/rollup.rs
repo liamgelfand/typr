@@ -35,7 +35,11 @@ pub fn rollup_batch(
 }
 
 /// Roll up a complete, self-contained list of events.
-pub fn rollup_session(conn: &Connection, session_id: &str, events: &[KeyEvent]) -> Result<(), String> {
+pub fn rollup_session(
+    conn: &Connection,
+    session_id: &str,
+    events: &[KeyEvent],
+) -> Result<(), String> {
     let mut inferrer = Inferrer::new();
     let mut inference = infer_batch(&mut inferrer, events);
     inferrer.finish(&mut inference);
@@ -44,7 +48,11 @@ pub fn rollup_session(conn: &Connection, session_id: &str, events: &[KeyEvent]) 
 
 /// Persist inferred corrections and bigram attempts. A correction is an error
 /// on the bigram the user meant, plus the typed -> intended substitution.
-pub fn apply_inference(conn: &Connection, session_id: &str, inference: &Inference) -> Result<(), String> {
+pub fn apply_inference(
+    conn: &Connection,
+    session_id: &str,
+    inference: &Inference,
+) -> Result<(), String> {
     if inference.attempts.is_empty() && inference.corrections.is_empty() {
         return Ok(());
     }
@@ -56,7 +64,8 @@ pub fn apply_inference(conn: &Connection, session_id: &str, inference: &Inferenc
     };
     record_corrections(conn, session_id, &inference.corrections)?;
     for a in &inference.attempts {
-        queries::upsert_bigram_stat(conn, &a.bigram, 0, 1, a.delay_ms).map_err(|e| e.to_string())?;
+        queries::upsert_bigram_stat(conn, &a.bigram, 0, 1, a.delay_ms)
+            .map_err(|e| e.to_string())?;
     }
     match tx {
         Some(tx) => tx.commit().map_err(|e| e.to_string()),

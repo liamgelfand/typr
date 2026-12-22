@@ -33,7 +33,11 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
         let _ = tray.set_tooltip(Some(tooltip));
     }
     if let Some(menu) = app.try_state::<TrayMenu>() {
-        let text = if status == Some(true) { "Resume capture" } else { "Pause capture" };
+        let text = if status == Some(true) {
+            "Resume capture"
+        } else {
+            "Pause capture"
+        };
         let _ = menu.pause.set_text(text);
         let _ = menu.pause.set_enabled(status.is_some());
     }
@@ -154,18 +158,19 @@ pub fn run() {
                 let pause = MenuItem::with_id(app, "pause", "Pause capture", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Typr", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show, &pause, &quit])?;
-                app.manage(TrayMenu { pause: pause.clone() });
+                app.manage(TrayMenu {
+                    pause: pause.clone(),
+                });
 
                 // Square Forest Ink icon for tray (rounded icon stays on the window).
-                let tray_icon = match tauri::image::Image::from_bytes(include_bytes!(
-                    "../icons/tray-32.png"
-                )) {
-                    Ok(icon) => icon,
-                    Err(e) => {
-                        eprintln!("typr: tray icon load failed ({e}), using window icon");
-                        app.default_window_icon().unwrap().clone()
-                    }
-                };
+                let tray_icon =
+                    match tauri::image::Image::from_bytes(include_bytes!("../icons/tray-32.png")) {
+                        Ok(icon) => icon,
+                        Err(e) => {
+                            eprintln!("typr: tray icon load failed ({e}), using window icon");
+                            app.default_window_icon().unwrap().clone()
+                        }
+                    };
 
                 let _tray = TrayIconBuilder::with_id(TRAY_ID)
                     .icon(tray_icon)

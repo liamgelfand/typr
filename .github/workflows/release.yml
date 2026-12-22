@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Verify tag matches app version
+        run: node scripts/check-versions.mjs --tag "${{ github.ref_name }}"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,7 +52,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
-        run: npm install
+        run: npm ci
 
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0

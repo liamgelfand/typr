@@ -313,7 +313,10 @@ impl Sink {
         if self.window_generation.load(Ordering::SeqCst) != generation {
             return false;
         }
-        *window = CachedWindow { decision, checked_at };
+        *window = CachedWindow {
+            decision,
+            checked_at,
+        };
         true
     }
 
@@ -369,7 +372,9 @@ impl Sink {
             let window = self.window.lock();
             match &window.decision {
                 // A stale decision (poller stalled) counts as unknown.
-                WindowDecision::Capture(hash) if now - window.checked_at <= MAX_DECISION_AGE => hash.clone(),
+                WindowDecision::Capture(hash) if now - window.checked_at <= MAX_DECISION_AGE => {
+                    hash.clone()
+                }
                 _ => return,
             }
         };
@@ -456,17 +461,22 @@ fn ensure_listening() {
         return;
     }
     *status = ListenerStatus::Running;
-    let spawned = thread::Builder::new().name("typr-key-hook".into()).spawn(|| {
-        let hook = hook();
-        let mut mods = Modifiers::default();
-        let result = rdev::listen(move |event| hook.handle(&event.event_type, &mut mods));
-        let msg = match result {
-            Err(e) => listen_error_message(&format!("{e:?}")),
-            Ok(()) => "Keyboard listener stopped unexpectedly. Turn capture off and on to retry.".into(),
-        };
-        eprintln!("typr: {msg}");
-        *hook.listener.lock() = ListenerStatus::Failed(msg);
-    });
+    let spawned = thread::Builder::new()
+        .name("typr-key-hook".into())
+        .spawn(|| {
+            let hook = hook();
+            let mut mods = Modifiers::default();
+            let result = rdev::listen(move |event| hook.handle(&event.event_type, &mut mods));
+            let msg = match result {
+                Err(e) => listen_error_message(&format!("{e:?}")),
+                Ok(()) => {
+                    "Keyboard listener stopped unexpectedly. Turn capture off and on to retry."
+                        .into()
+                }
+            };
+            eprintln!("typr: {msg}");
+            *hook.listener.lock() = ListenerStatus::Failed(msg);
+        });
     if let Err(e) = spawned {
         *status = ListenerStatus::Failed(listen_error_message(&e.to_string()));
     }
@@ -518,7 +528,12 @@ fn active_window_title() -> Option<String> {
 /// Where flushed batches are written; a trait so the flush loop can be
 /// tested without a database.
 trait Store {
-    fn write(&mut self, session_id: &str, events: &[KeyEvent], inference: &Inference) -> Result<(), String>;
+    fn write(
+        &mut self,
+        session_id: &str,
+        events: &[KeyEvent],
+        inference: &Inference,
+    ) -> Result<(), String>;
     fn end_session(&mut self, session_id: &str) -> Result<(), String>;
 }
 
@@ -530,18 +545,30 @@ struct DbStore {
 impl Store for DbStore {
     /// All of a batch's writes commit together or not at all, so a failed
     /// batch can be retried without double counting.
-    fn write(&mut self, session_id: &str, events: &[KeyEvent], inference: &Inference) -> Result<(), String> {
+    fn write(
+        &mut self,
+        session_id: &str,
+        events: &[KeyEvent],
+        inference: &Inference,
+    ) -> Result<(), String> {
         let conn = self.db.conn();
-        let presses: Vec<KeyEvent> = events.iter().filter(|e| e.event_type == "press").cloned().collect();
+        let presses: Vec<KeyEvent> = events
+            .iter()
+            .filter(|e| e.event_type == "press")
+            .cloned()
+            .collect();
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         // Only aggregates are persisted by default: the ordered keylog is
         // rolled up in memory and dropped. Users can opt in to keeping it.
-        if !presses.is_empty() && queries::store_raw_events_enabled(conn).map_err(|e| e.to_string())? {
+        if !presses.is_empty()
+            && queries::store_raw_events_enabled(conn).map_err(|e| e.to_string())?
+        {
             queries::insert_events_batch(conn, &presses).map_err(|e| e.to_string())?;
         }
         typr_analytics::apply_inference(conn, session_id, inference)?;
         if !presses.is_empty() {
-            queries::add_session_key_count(conn, session_id, presses.len() as i64).map_err(|e| e.to_string())?;
+            queries::add_session_key_count(conn, session_id, presses.len() as i64)
+                .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
     }
@@ -579,7 +606,12 @@ impl Flusher {
 
     /// Write `new` (after anything pending). `finish` also commits the word
     /// still being typed (end of session).
-    fn flush(&mut self, new: Vec<KeyEvent>, finish: bool, store: &mut impl Store) -> Result<(), String> {
+    fn flush(
+        &mut self,
+        new: Vec<KeyEvent>,
+        finish: bool,
+        store: &mut impl Store,
+    ) -> Result<(), String> {
         self.pending.extend(new);
         cap_pending(&mut self.pending);
         if self.pending.is_empty() && !finish {
@@ -657,7 +689,8 @@ fn flush_tick(sink: &Sink, flusher: &mut Flusher, store: &mut impl Store, stoppi
             }
         }
     }
-    sink.retrying.store(flusher.pending.len(), Ordering::Relaxed);
+    sink.retrying
+        .store(flusher.pending.len(), Ordering::Relaxed);
 }
 
 /// Modifier keys currently held, tracked from press/release events.
@@ -669,14 +702,18 @@ struct Modifiers {
 impl Modifiers {
     fn update(&mut self, event: &EventType) {
         match *event {
-            EventType::KeyPress(k) if is_modifier(k) && !self.held.contains(&k) => self.held.push(k),
+            EventType::KeyPress(k) if is_modifier(k) && !self.held.contains(&k) => {
+                self.held.push(k)
+            }
             EventType::KeyRelease(k) => self.held.retain(|&h| h != k),
             _ => {}
         }
     }
 
     fn shift(&self) -> bool {
-        self.held.iter().any(|k| matches!(k, Key::ShiftLeft | Key::ShiftRight))
+        self.held
+            .iter()
+            .any(|k| matches!(k, Key::ShiftLeft | Key::ShiftRight))
     }
 
     /// Ctrl/Alt/Meta: the key is a shortcut, not text.
@@ -684,7 +721,12 @@ impl Modifiers {
         self.held.iter().any(|k| {
             matches!(
                 k,
-                Key::ControlLeft | Key::ControlRight | Key::Alt | Key::AltGr | Key::MetaLeft | Key::MetaRight
+                Key::ControlLeft
+                    | Key::ControlRight
+                    | Key::Alt
+                    | Key::AltGr
+                    | Key::MetaLeft
+                    | Key::MetaRight
             )
         })
     }
@@ -711,7 +753,11 @@ fn key_to_string(key: Key, mods: &Modifiers) -> String {
     if mods.chord() && !is_modifier(key) {
         // Shortcuts aren't typing (and Ctrl+C mustn't be logged as "c").
         // Ctrl/Alt+Backspace deletes a whole word.
-        return if key == Key::Backspace { WORD_DELETE_KEY.into() } else { "Chord".into() };
+        return if key == Key::Backspace {
+            WORD_DELETE_KEY.into()
+        } else {
+            "Chord".into()
+        };
     }
     if let Some(c) = key_to_char(key) {
         // Shift+digit types a symbol, not the digit.
@@ -836,7 +882,11 @@ mod tests {
     }
 
     fn presses(events: &[KeyEvent]) -> Vec<&str> {
-        events.iter().filter(|e| e.event_type == "press").map(|e| e.key_code.as_str()).collect()
+        events
+            .iter()
+            .filter(|e| e.event_type == "press")
+            .map(|e| e.key_code.as_str())
+            .collect()
     }
 
     fn press(hook: &Hook, mods: &mut Modifiers, key: Key) {
@@ -963,7 +1013,10 @@ mod tests {
             sink.on_event(&EventType::ButtonPress(rdev::Button::Left), &mods);
             poll(&sink, seen.clone());
             let events = drain(&sink);
-            assert!(presses(&events).is_empty(), "kept keys after poll saw {seen:?}");
+            assert!(
+                presses(&events).is_empty(),
+                "kept keys after poll saw {seen:?}"
+            );
             assert_eq!(events.len(), 1, "the click marker stays");
         }
     }
@@ -1018,7 +1071,10 @@ mod tests {
         assert!(flusher.pending.is_empty());
         assert!(store.written.lock().is_empty());
         assert_eq!(sink.buffered(), 0);
-        assert_eq!(format!("{:?}", flusher.inferrer), format!("{:?}", Inferrer::new()));
+        assert_eq!(
+            format!("{:?}", flusher.inferrer),
+            format!("{:?}", Inferrer::new())
+        );
     }
 
     #[test]
@@ -1042,11 +1098,19 @@ mod tests {
         // Poller reads the generation and title, then a click lands.
         let generation = sink.window_generation.load(Ordering::SeqCst);
         sink.invalidate_window();
-        assert!(!sink.store_window(generation, WindowDecision::Capture("old".into()), sink.now()));
+        assert!(!sink.store_window(
+            generation,
+            WindowDecision::Capture("old".into()),
+            sink.now()
+        ));
         assert_eq!(window(&sink), WindowDecision::Unknown);
 
         let generation = sink.window_generation.load(Ordering::SeqCst);
-        assert!(sink.store_window(generation, WindowDecision::Capture("new".into()), sink.now()));
+        assert!(sink.store_window(
+            generation,
+            WindowDecision::Capture("new".into()),
+            sink.now()
+        ));
         assert_eq!(window(&sink), WindowDecision::Capture("new".into()));
     }
 
@@ -1054,7 +1118,10 @@ mod tests {
     fn window_decision_fails_closed() {
         let filter = PrivacyFilter::new(vec!["1password".into()], "salt".into());
         assert_eq!(decide_window(&filter, None), WindowDecision::Unknown);
-        assert_eq!(decide_window(&filter, Some("1Password")), WindowDecision::Blocked);
+        assert_eq!(
+            decide_window(&filter, Some("1Password")),
+            WindowDecision::Blocked
+        );
         assert_eq!(
             decide_window(&filter, Some("notes.md")),
             WindowDecision::Capture(filter.hash_title("notes.md"))
@@ -1103,13 +1170,22 @@ mod tests {
         let mut flusher = Flusher::new("s".into());
 
         store.fail.store(true, Ordering::SeqCst);
-        assert!(flusher.flush(vec![key("a", 0.0), key("b", 0.1)], false, &mut store).is_err());
+        assert!(flusher
+            .flush(vec![key("a", 0.0), key("b", 0.1)], false, &mut store)
+            .is_err());
         assert_eq!(flusher.pending.len(), 2);
 
         store.fail.store(false, Ordering::SeqCst);
-        flusher.flush(vec![key("c", 0.2)], false, &mut store).unwrap();
+        flusher
+            .flush(vec![key("c", 0.2)], false, &mut store)
+            .unwrap();
         assert!(flusher.pending.is_empty());
-        let codes: Vec<String> = store.written.lock().iter().map(|e| e.key_code.clone()).collect();
+        let codes: Vec<String> = store
+            .written
+            .lock()
+            .iter()
+            .map(|e| e.key_code.clone())
+            .collect();
         assert_eq!(codes, ["a", "b", "c"]);
     }
 
@@ -1128,7 +1204,10 @@ mod tests {
         flaky.fail.store(false, Ordering::SeqCst);
         retried.flush(vec![], true, &mut flaky).unwrap();
 
-        assert_eq!(format!("{:?}", clean.inferrer), format!("{:?}", retried.inferrer));
+        assert_eq!(
+            format!("{:?}", clean.inferrer),
+            format!("{:?}", retried.inferrer)
+        );
     }
 
     #[test]
@@ -1136,21 +1215,32 @@ mod tests {
         let mut store = FakeStore::default();
         store.fail.store(true, Ordering::SeqCst);
         let mut flusher = Flusher::new("s".into());
-        let events: Vec<KeyEvent> = (0..MAX_PENDING_EVENTS + 5).map(|i| key(&i.to_string(), i as f64)).collect();
+        let events: Vec<KeyEvent> = (0..MAX_PENDING_EVENTS + 5)
+            .map(|i| key(&i.to_string(), i as f64))
+            .collect();
         let _ = flusher.flush(events, false, &mut store);
 
         assert_eq!(flusher.pending.len(), MAX_PENDING_EVENTS);
         assert_eq!(flusher.pending[0].event_type, MARKER_EVENT);
         assert_eq!(flusher.pending[1].key_code, "6");
-        assert_eq!(flusher.pending.last().unwrap().key_code, (MAX_PENDING_EVENTS + 4).to_string());
+        assert_eq!(
+            flusher.pending.last().unwrap().key_code,
+            (MAX_PENDING_EVENTS + 4).to_string()
+        );
     }
 
     #[test]
     fn db_batch_commits_all_or_nothing() {
         let dir = std::env::temp_dir().join(format!("typr-capture-test-{}", std::process::id()));
-        let mut store = DbStore { db: Database::open(dir.join("t.db")).unwrap() };
+        let mut store = DbStore {
+            db: Database::open(dir.join("t.db")).unwrap(),
+        };
         let bigrams = |store: &DbStore| -> i64 {
-            store.db.conn().query_row("SELECT COUNT(*) FROM bigram_stats", [], |r| r.get(0)).unwrap()
+            store
+                .db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM bigram_stats", [], |r| r.get(0))
+                .unwrap()
         };
         let events = vec![key("t", 0.0), key("h", 0.1), key("e", 0.2), key(" ", 0.3)];
         let mut inferrer = Inferrer::new();
@@ -1159,11 +1249,19 @@ mod tests {
         assert!(!inference.attempts.is_empty());
 
         // The key-count update fails after the bigrams were written: nothing sticks.
-        store.db.conn().execute_batch("DROP TABLE sessions").unwrap();
+        store
+            .db
+            .conn()
+            .execute_batch("DROP TABLE sessions")
+            .unwrap();
         assert!(store.write("s", &events, &inference).is_err());
         assert_eq!(bigrams(&store), 0);
 
-        store.db.conn().execute_batch("CREATE TABLE sessions (id TEXT, key_count INTEGER)").unwrap();
+        store
+            .db
+            .conn()
+            .execute_batch("CREATE TABLE sessions (id TEXT, key_count INTEGER)")
+            .unwrap();
         store.write("s", &events, &inference).unwrap();
         assert!(bigrams(&store) > 0);
 
@@ -1186,7 +1284,11 @@ mod tests {
         let t = Instant::now();
         signal.stop();
         thread.join().unwrap();
-        assert!(t.elapsed() < Duration::from_millis(500), "stop took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "stop took {:?}",
+            t.elapsed()
+        );
         assert_eq!(store.written.lock().len(), 1);
         assert!(store.ended.load(Ordering::SeqCst));
     }
@@ -1206,7 +1308,11 @@ mod tests {
         while store.written.lock().is_empty() && t.elapsed() < FLUSH_INTERVAL {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(t.elapsed() < Duration::from_secs(1), "flush took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "flush took {:?}",
+            t.elapsed()
+        );
         signal.stop();
         thread.join().unwrap();
     }
