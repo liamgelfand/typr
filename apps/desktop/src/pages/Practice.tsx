@@ -106,6 +106,7 @@ export function Practice() {
         duration_ms: res.durationMs,
         keystrokes: res.keystrokes,
         misses: res.misses,
+        mode,
       });
       const completed: Round = { text: typed, result: res, stats };
       window.dispatchEvent(new Event(PROGRESS_EVENT));
@@ -114,7 +115,7 @@ export function Practice() {
       // Refresh the profile so the next text targets current weak spots.
       api.getErrorProfile().then((p) => (weakRef.current = p.weak_bigrams));
     },
-    [text]
+    [text, mode]
   );
 
   const latest = history[history.length - 1] ?? null;
