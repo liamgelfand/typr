@@ -1,6 +1,6 @@
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 use typr_analytics::ErrorProfile;
 use typr_db::{queries, Correction, DrillCard};
 use uuid::Uuid;
@@ -10,6 +10,8 @@ pub struct CaptureStatus {
     pub running: bool,
     pub paused: bool,
     pub events_buffered: usize,
+    /// Why capture isn't receiving keys (e.g. missing macOS permission).
+    pub error: Option<String>,
 }
 
 /// A single wrong keystroke captured during a typing run. `prev` is the
@@ -87,34 +89,41 @@ pub fn ensure_capture_started(state: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn start_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
-    ensure_capture_started(&state)?;
+pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let started = ensure_capture_started(&state);
+    crate::refresh_tray(&app);
+    started?;
     let guard = state.capture.lock();
     Ok(capture_status_from_guard(&guard))
 }
 
-#[tauri::command]
-pub fn stop_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
-    let mut guard = state.capture.lock();
-    if let Some(mut handle) = guard.take() {
+/// Stop capture and wait for its final flush. The handle is taken out of the
+/// mutex first so status polls aren't blocked meanwhile.
+fn stop_capture_handle(state: &AppState) {
+    let handle = state.capture.lock().take();
+    if let Some(mut handle) = handle {
         handle.stop();
     }
+}
+
+#[tauri::command]
+pub fn stop_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    stop_capture_handle(&state);
+    crate::refresh_tray(&app);
     queries::set_setting(state.db.lock().conn(), "capture_enabled", "false")
         .map_err(|e| e.to_string())?;
     Ok(CaptureStatus {
         running: false,
         paused: false,
         events_buffered: 0,
+        error: None,
     })
 }
 
 #[tauri::command]
-pub fn toggle_pause_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+pub fn toggle_pause_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    crate::toggle_pause(&app);
     let guard = state.capture.lock();
-    if let Some(handle) = guard.as_ref() {
-        let paused = !handle.is_paused();
-        handle.set_paused(paused);
-    }
     Ok(capture_status_from_guard(&guard))
 }
 
@@ -131,12 +140,14 @@ fn capture_status_from_guard(guard: &parking_lot::MutexGuard<Option<typr_capture
             running: s.running,
             paused: s.paused,
             events_buffered: s.events_buffered,
+            error: s.error,
         }
     } else {
         CaptureStatus {
             running: false,
             paused: false,
             events_buffered: 0,
+            error: None,
         }
     }
 }
@@ -186,11 +197,9 @@ pub fn export_data(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn delete_all_data(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.capture.lock();
-    if let Some(mut handle) = guard.take() {
-        handle.stop();
-    }
+pub fn delete_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    stop_capture_handle(&state);
+    crate::refresh_tray(&app);
     let db = state.db.lock();
     queries::delete_all_user_data(db.conn()).map_err(|e| e.to_string())?;
     // Capture was just stopped; record that so it doesn't silently restart on

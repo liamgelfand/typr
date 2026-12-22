@@ -2,6 +2,8 @@ export interface CaptureStatus {
   running: boolean;
   paused: boolean;
   events_buffered: number;
+  /** Why capture isn't receiving keys (e.g. missing macOS permission). */
+  error?: string | null;
 }
 
 export interface BigramStat {

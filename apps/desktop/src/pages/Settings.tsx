@@ -137,6 +137,11 @@ export function Settings() {
               : "Recording. Pause quickly with the sidebar control or your global hotkey (Ctrl/Cmd+Shift+P)."}
           </p>
         )}
+        {capture?.error && (
+          <p className="mt-2 text-xs" style={{ color: "var(--danger, #c0392b)" }}>
+            {capture.error}
+          </p>
+        )}
         <div className="mt-4 flex items-center justify-between gap-4">
           <div>
             <p className="text-sm font-medium">Keep raw keystroke log</p>
