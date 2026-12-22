@@ -3,8 +3,24 @@ import { api } from "../api";
 import { PracticeVsDrills } from "../components/PracticeVsDrills";
 import { RoundReview } from "../components/RoundReview";
 import { TypingTest, type TypingRunResult } from "../components/TypingTest";
-import { generatePracticeText } from "../drill-engine";
+import {
+  generatePracticeText,
+  PRACTICE_MODES,
+  type PracticeMode,
+} from "../drill-engine";
 import type { TypingStats, WeakBigram } from "../types";
+
+const MODE_KEY = "typr.practiceMode";
+
+function loadMode(): PracticeMode {
+  try {
+    const v = localStorage.getItem(MODE_KEY);
+    if (PRACTICE_MODES.some((m) => m.id === v)) return v as PracticeMode;
+  } catch {
+    // localStorage unavailable; fall back to the default.
+  }
+  return "words";
+}
 
 interface Round {
   text: string;
@@ -13,7 +29,9 @@ interface Round {
 }
 
 export function Practice() {
-  const [text, setText] = useState(() => generatePracticeText());
+  const [mode, setMode] = useState<PracticeMode>(loadMode);
+  const modeRef = useRef(mode);
+  const [text, setText] = useState(() => generatePracticeText([], 14, mode));
   const [round, setRound] = useState(0);
   // The just-completed line, kept on screen until the user starts the next one.
   const [review, setReview] = useState<Round | null>(null);
@@ -24,14 +42,27 @@ export function Practice() {
   useEffect(() => {
     api.getErrorProfile().then((p) => {
       weakRef.current = p.weak_bigrams;
-      if (round === 0) setText(generatePracticeText(p.weak_bigrams));
+      if (round === 0) setText(generatePracticeText(p.weak_bigrams, 14, modeRef.current));
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const next = useCallback(() => {
     setReview(null);
-    setText(generatePracticeText(weakRef.current));
+    setText(generatePracticeText(weakRef.current, 14, modeRef.current));
+    setRound((r) => r + 1);
+  }, []);
+
+  const changeMode = useCallback((m: PracticeMode) => {
+    modeRef.current = m;
+    setMode(m);
+    try {
+      localStorage.setItem(MODE_KEY, m);
+    } catch {
+      // Persistence is best-effort.
+    }
+    setReview(null);
+    setText(generatePracticeText(weakRef.current, 14, m));
     setRound((r) => r + 1);
   }, []);
 
@@ -68,6 +99,24 @@ export function Practice() {
       </header>
 
       <PracticeVsDrills active="practice" />
+
+      <div className="mb-5 flex flex-wrap gap-2" role="group" aria-label="Practice mode">
+        {PRACTICE_MODES.map((m) => (
+          <button
+            key={m.id}
+            onClick={() => changeMode(m.id)}
+            aria-pressed={mode === m.id}
+            className="rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-90"
+            style={{
+              borderColor: mode === m.id ? "var(--accent-border)" : "var(--border)",
+              background: mode === m.id ? "var(--accent-bg)" : "transparent",
+              color: mode === m.id ? "var(--accent)" : "var(--text-secondary)",
+            }}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
 
       {latest && (
         <ScoreBar latest={latest.stats} prev={prev?.stats ?? null} round={history.length} />

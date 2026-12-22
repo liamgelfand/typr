@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CODE_SYMBOLS,
+  WORDS,
+  drillQuality,
+  generatePracticeText,
+  targetBigramAccuracy,
   generateDrillText,
   generateDrillsFromWeakBigrams,
   qualityFromPerformance,
   sm2Review,
 } from "./drill-engine";
-import type { DrillCard, WeakBigram } from "./types";
+import type { DrillCard, TypingMiss, WeakBigram } from "./types";
 
 const card = (over: Partial<DrillCard> = {}): DrillCard => ({
   id: "drill-th",
@@ -91,5 +96,92 @@ describe("generateDrillsFromWeakBigrams", () => {
       expect(c.interval_days).toBe(0);
       expect(c.prompt).toContain(c.target_keys);
     }
+  });
+});
+
+describe("generatePracticeText", () => {
+  const weak = [{ bigram: "th" }, { bigram: "qu" }] as WeakBigram[];
+  const gen = (mode: Parameters<typeof generatePracticeText>[2]) =>
+    Array.from({ length: 50 }, () => generatePracticeText(weak, 14, mode).split(" "));
+
+  it("has a large real-word bank", () => {
+    expect(WORDS.length).toBeGreaterThanOrEqual(450);
+    expect(WORDS.every((w) => /^[a-z]+$/.test(w))).toBe(true);
+  });
+
+  it("words mode uses only bank words (no synthetic syllables)", () => {
+    const bank = new Set(WORDS);
+    for (const line of gen("words")) {
+      expect(line).toHaveLength(14);
+      expect(line.every((w) => bank.has(w))).toBe(true);
+    }
+  });
+
+  it("capitals mode is sentence-cased, punctuated words", () => {
+    const bank = new Set(WORDS);
+    for (const line of gen("capitals")) {
+      for (const tok of line) {
+        expect(tok).toMatch(/^[A-Za-z]+[,;:.?!]?$/);
+        expect(bank.has(tok.replace(/[^A-Za-z]/g, "").toLowerCase())).toBe(true);
+      }
+      expect(line[0]).toMatch(/^[A-Z]/);
+      expect(line[line.length - 1]).toMatch(/[.?!]$/);
+    }
+  });
+
+  it("numbers mode mixes numbers and words", () => {
+    const bank = new Set(WORDS);
+    const all = gen("numbers").flat();
+    expect(all.every((t) => /^\d+(\.\d+)?$/.test(t) || bank.has(t))).toBe(true);
+    expect(all.some((t) => /^\d/.test(t))).toBe(true);
+  });
+
+  it("code mode only uses letters, digits and code symbols", () => {
+    const ok = new Set("abcdefghijklmnopqrstuvwxyz0123456789" + CODE_SYMBOLS);
+    const all = gen("code").flat();
+    for (const t of all) expect([...t].every((c) => ok.has(c))).toBe(true);
+    expect(all.some((t) => /[{}()[\];:=<>/\|&_\-+*]/.test(t))).toBe(true);
+  });
+
+  it("drills stay letter-only", () => {
+    expect(generateDrillText("th")).toMatch(/^[a-z ]+$/);
+  });
+});
+
+describe("drill grading", () => {
+  const miss = (index: number, prompt: string): TypingMiss => ({
+    prev: prompt[index - 1],
+    expected: prompt[index],
+    typed: "x",
+    index,
+  });
+  const prompt = "the then cat"; // "th" at indexes 1 and 5
+
+  it("is null when the bigram is absent", () => {
+    expect(targetBigramAccuracy("cat", "th", [])).toBeNull();
+  });
+
+  it("counts target misses over occurrences, deduped by position", () => {
+    expect(targetBigramAccuracy(prompt, "th", [])).toBe(100);
+    expect(targetBigramAccuracy(prompt, "th", [miss(1, prompt)])).toBe(50);
+    expect(targetBigramAccuracy(prompt, "th", [miss(1, prompt), miss(1, prompt)])).toBe(50);
+    expect(
+      targetBigramAccuracy(prompt, "th", [miss(1, prompt), miss(5, prompt)])
+    ).toBe(0);
+  });
+
+  it("ignores misses on other bigrams", () => {
+    expect(targetBigramAccuracy(prompt, "th", [miss(2, prompt), miss(10, prompt)])).toBe(100);
+  });
+
+  it("blends 70% target / 30% overall into quality", () => {
+    // Perfect target, sloppy overall: 0.7*100 + 0.3*80 = 94 -> 3
+    expect(drillQuality(prompt, "th", [], 80, 3)).toBe(3);
+    // Missed target, perfect overall: 0.7*0 + 0.3*100 = 30 -> 0
+    expect(drillQuality(prompt, "th", [miss(1, prompt), miss(5, prompt)], 100, 0)).toBe(0);
+    // Clean run
+    expect(drillQuality(prompt, "th", [], 100, 0)).toBe(5);
+    // Bigram absent: overall only
+    expect(drillQuality("cat", "th", [], 97, 1)).toBe(4);
   });
 });

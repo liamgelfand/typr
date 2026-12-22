@@ -11,10 +11,10 @@ export interface TypingMiss {
 export interface TypingRunResult {
   durationMs: number;
   keystrokes: number;
+  /** Distinct target positions that were missed (one error per position). */
   errors: number;
+  /** Every wrong keystroke, for the backend's corrections. */
   misses: TypingMiss[];
-  wpm: number;
-  accuracy: number;
 }
 
 interface Props {
@@ -36,24 +36,45 @@ export function TypingTest({ text, onComplete, label }: Props) {
   const [pos, setPos] = useState(0);
   const [wrong, setWrong] = useState(false);
   const [liveErrors, setLiveErrors] = useState(0);
+  const [started, setStarted] = useState(false);
+  // Re-render tick so live WPM keeps moving between keystrokes.
+  const [, setTick] = useState(0);
   const [focused, setFocused] = useState(false);
 
   const startRef = useRef<number | null>(null);
   const keystrokesRef = useRef(0);
   const missesRef = useRef<TypingMiss[]>([]);
+  const erroredRef = useRef(new Set<number>());
+  const composingRef = useRef(false);
   const doneRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  const reset = useCallback(() => {
     setPos(0);
     setWrong(false);
     setLiveErrors(0);
+    setStarted(false);
     startRef.current = null;
     keystrokesRef.current = 0;
     missesRef.current = [];
+    erroredRef.current = new Set();
+    composingRef.current = false;
     doneRef.current = false;
     surfaceRef.current?.focus();
-  }, [text]);
+  }, []);
+
+  useEffect(() => {
+    reset();
+  }, [text, reset]);
+
+  useEffect(() => {
+    if (!started) return;
+    const id = window.setInterval(() => {
+      if (doneRef.current) window.clearInterval(id);
+      else setTick((t) => t + 1);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [started]);
 
   /** Replay the shake CSS without remounting the surface (remounting drops focus). */
   const playShake = useCallback(() => {
@@ -68,26 +89,29 @@ export function TypingTest({ text, onComplete, label }: Props) {
     if (doneRef.current) return;
     doneRef.current = true;
     const durationMs = startRef.current ? performance.now() - startRef.current : 0;
-    const minutes = durationMs / 60000;
-    const wpm = minutes > 0 ? Math.round(chars.length / 5 / minutes) : 0;
-    const ks = keystrokesRef.current;
-    const errs = missesRef.current.length;
-    const accuracy = ks > 0 ? Math.max(0, ((ks - errs) / ks) * 100) : 100;
+    // WPM/accuracy are computed once, by the backend (`record_typing`).
     onComplete({
       durationMs,
-      keystrokes: ks,
-      errors: errs,
+      keystrokes: keystrokesRef.current,
+      errors: erroredRef.current.size,
       misses: missesRef.current,
-      wpm,
-      accuracy,
     });
-  }, [chars.length, onComplete]);
+  }, [onComplete]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (doneRef.current) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key;
+      // Dead keys and IME composition produce no real keystroke; ignore them.
+      if (composingRef.current || e.nativeEvent.isComposing || key === "Dead" || key === "Process") {
+        return;
+      }
+      if (key === "Escape") {
+        e.preventDefault();
+        reset();
+        return;
+      }
       if (key === "Backspace") {
         e.preventDefault();
         return;
@@ -95,7 +119,10 @@ export function TypingTest({ text, onComplete, label }: Props) {
       if (key.length !== 1) return;
       e.preventDefault();
 
-      if (startRef.current === null) startRef.current = performance.now();
+      if (startRef.current === null) {
+        startRef.current = performance.now();
+        setStarted(true);
+      }
       keystrokesRef.current += 1;
 
       const expected = chars[pos];
@@ -111,17 +138,18 @@ export function TypingTest({ text, onComplete, label }: Props) {
           typed: key,
           index: pos,
         });
-        setLiveErrors((n) => n + 1);
+        erroredRef.current.add(pos);
+        setLiveErrors(erroredRef.current.size);
         setWrong(true);
         playShake();
       }
     },
-    [chars, pos, finish, playShake]
+    [chars, pos, finish, playShake, reset]
   );
 
   const progress = chars.length > 0 ? Math.round((pos / chars.length) * 100) : 0;
   const liveWpm = (() => {
-    if (!startRef.current || pos === 0) return 0;
+    if (!started || !startRef.current || pos === 0) return 0;
     const minutes = (performance.now() - startRef.current) / 60000;
     return minutes > 0 ? Math.round(pos / 5 / minutes) : 0;
   })();
@@ -149,6 +177,12 @@ export function TypingTest({ text, onComplete, label }: Props) {
         ref={surfaceRef}
         tabIndex={0}
         onKeyDown={handleKeyDown}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+        }}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         className={`typing-surface relative rounded-2xl border p-7 text-2xl backdrop-blur transition ${
