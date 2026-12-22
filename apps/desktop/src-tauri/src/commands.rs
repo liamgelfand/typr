@@ -221,6 +221,39 @@ fn is_bigram_char(c: char) -> bool {
     c.is_alphanumeric()
 }
 
+/// Errors counted at most once per target position (misses without an index
+/// each count). Used for display only; accuracy counts every wrong keystroke.
+fn distinct_error_count(misses: &[TypingMiss]) -> i64 {
+    let mut positions = std::collections::HashSet::new();
+    misses
+        .iter()
+        .filter(|m| m.index.is_none_or(|i| positions.insert(i)))
+        .count() as i64
+}
+
+/// The one definition of typing stats, shown in the UI after a run:
+/// `wpm = chars / 5 / minutes`, `accuracy = correct keystrokes / keystrokes`
+/// (as a percentage), where `wrong_keystrokes` is every wrong key pressed,
+/// including repeats at the same position.
+fn compute_stats(
+    target_chars: usize,
+    duration_ms: f64,
+    keystrokes: i64,
+    wrong_keystrokes: i64,
+) -> (f64, f64) {
+    let wpm = if duration_ms > 0.0 {
+        (target_chars as f64 / 5.0) / (duration_ms / 60000.0)
+    } else {
+        0.0
+    };
+    let accuracy = if keystrokes > 0 {
+        ((keystrokes - wrong_keystrokes).max(0) as f64 / keystrokes as f64) * 100.0
+    } else {
+        100.0
+    };
+    (wpm, accuracy)
+}
+
 /// Persist a completed typing run (practice or drill). The frontend validates
 /// every keystroke, so we receive the exact set of wrong keystrokes and the
 /// true elapsed time rather than re-deriving them from a final string.
@@ -271,18 +304,13 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
         queries::end_session(conn, &session_id).map_err(|e| e.to_string())?;
     }
 
-    let target_chars = run.target.chars().count() as f64;
-    let errors = run.misses.len() as i64;
-    let wpm = if run.duration_ms > 0.0 {
-        (target_chars / 5.0) / (run.duration_ms / 60000.0)
-    } else {
-        0.0
-    };
-    let accuracy = if run.keystrokes > 0 {
-        ((run.keystrokes - errors).max(0) as f64 / run.keystrokes as f64) * 100.0
-    } else {
-        100.0
-    };
+    let errors = distinct_error_count(&run.misses);
+    let (wpm, accuracy) = compute_stats(
+        run.target.chars().count(),
+        run.duration_ms,
+        run.keystrokes,
+        run.misses.len() as i64,
+    );
 
     Ok(TypingStats {
         wpm,
@@ -313,4 +341,35 @@ pub fn save_drill_cards(state: State<'_, AppState>, cards: Vec<DrillCard>) -> Re
 #[tauri::command]
 pub fn get_event_count(state: State<'_, AppState>) -> Result<i64, String> {
     queries::event_count(state.db.lock().conn()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn miss(index: Option<usize>) -> TypingMiss {
+        TypingMiss {
+            prev: None,
+            expected: "a".into(),
+            typed: "b".into(),
+            index,
+        }
+    }
+
+    #[test]
+    fn errors_dedupe_by_position() {
+        let m = [miss(Some(1)), miss(Some(1)), miss(Some(2)), miss(None), miss(None)];
+        assert_eq!(distinct_error_count(&m), 4);
+    }
+
+    #[test]
+    fn stats_formula() {
+        let (wpm, acc) = compute_stats(50, 60_000.0, 52, 2);
+        assert!((wpm - 10.0).abs() < 1e-9);
+        assert!((acc - 50.0 / 52.0 * 100.0).abs() < 1e-9);
+        // 3 wrong keys at one position still cost 3 keystrokes of accuracy.
+        let (_, acc) = compute_stats(7, 1000.0, 10, 3);
+        assert!((acc - 70.0).abs() < 1e-9);
+        assert_eq!(compute_stats(5, 0.0, 0, 0), (0.0, 100.0));
+    }
 }

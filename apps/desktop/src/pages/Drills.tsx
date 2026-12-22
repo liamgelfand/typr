@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { PracticeVsDrills } from "../components/PracticeVsDrills";
 import { TypingTest, type TypingRunResult } from "../components/TypingTest";
 import {
+  drillQuality,
   generateDrillsFromWeakBigrams,
-  qualityFromPerformance,
+  generateDrillText,
   sm2Review,
 } from "../drill-engine";
 import type { DrillCard, TypingStats } from "../types";
@@ -15,6 +16,7 @@ export function Drills() {
   const [cards, setCards] = useState<DrillCard[]>([]);
   const [index, setIndex] = useState(0);
   const [stats, setStats] = useState<TypingStats | null>(null);
+  const [quality, setQuality] = useState(0);
   const [loading, setLoading] = useState(true);
   const [nextDue, setNextDue] = useState<number | null>(null);
   const advanceRef = useRef<number | null>(null);
@@ -66,23 +68,30 @@ export function Drills() {
     }
   }, [cards.length, index, load]);
 
+  // A fresh line for each presentation of a card, not the stored prompt.
+  const prompt = useMemo(
+    () => (cards[index] ? generateDrillText(cards[index].target_keys) : ""),
+    [cards, index]
+  );
+
   const onComplete = useCallback(
     async (res: TypingRunResult) => {
       const card = cards[index];
       if (!card) return;
       const s = await api.recordTyping({
         kind: "drill",
-        target: card.prompt,
+        target: prompt,
         duration_ms: res.durationMs,
         keystrokes: res.keystrokes,
         misses: res.misses,
       });
       setStats(s);
-      const quality = qualityFromPerformance(s.accuracy, s.errors);
+      const quality = drillQuality(prompt, card.target_keys, res.misses, s.accuracy, s.errors);
+      setQuality(quality);
       await api.saveDrillCards([sm2Review(card, quality)]);
       advanceRef.current = window.setTimeout(advance, ADVANCE_MS);
     },
-    [cards, index, advance]
+    [cards, index, advance, prompt]
   );
 
   const card = cards[index];
@@ -143,7 +152,7 @@ export function Drills() {
 
       <TypingTest
         key={`${index}-${card.id}`}
-        text={card.prompt}
+        text={prompt}
         onComplete={onComplete}
         label={`Drill — ${card.target_keys}`}
       />
@@ -165,7 +174,7 @@ export function Drills() {
                 Scheduled
               </p>
               <p className="mt-1 text-sm" style={{ color: "var(--accent)" }}>
-                {gradeLabel(qualityFromPerformance(stats.accuracy, stats.errors))}
+                {gradeLabel(quality)}
               </p>
             </div>
           </div>
