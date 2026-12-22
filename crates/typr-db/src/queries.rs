@@ -30,6 +30,13 @@ pub struct BigramStat {
     pub delay_p95_ms: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubstitutionPair {
+    pub typed: String,
+    pub intended: String,
+    pub count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrillCard {
     pub id: String,
@@ -113,6 +120,31 @@ pub fn insert_correction(conn: &Connection, c: &Correction) -> Result<(), DbErro
     Ok(())
 }
 
+/// Recent delay samples kept per bigram for the p50/p95 estimate.
+pub const DELAY_SAMPLES_PER_BIGRAM: i64 = 50;
+/// Bigrams with fewer attempts than this are too noisy to rank as weak.
+pub const WEAK_MIN_ATTEMPTS: i64 = 5;
+/// Additive smoothing for weak-bigram ranking: one pseudo-error over ten
+/// pseudo-attempts, so 1/1 doesn't outrank 30/100.
+pub const SMOOTHING_ERRORS: f64 = 1.0;
+pub const SMOOTHING_ATTEMPTS: f64 = 10.0;
+
+/// Error rate shrunk towards a 10% prior; what weak bigrams are ranked by.
+pub fn smoothed_error_rate(error_count: i64, attempt_count: i64) -> f64 {
+    (error_count as f64 + SMOOTHING_ERRORS) / (attempt_count as f64 + SMOOTHING_ATTEMPTS)
+}
+
+/// Linearly interpolated percentile (`p` in 0..=1) of already-sorted samples.
+pub fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+    let last = sorted.len().checked_sub(1)?;
+    let rank = p.clamp(0.0, 1.0) * last as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    Some(sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64))
+}
+
+/// Add to a bigram's counts and, if given, record one inter-key delay sample.
+/// `error_count` never exceeds `attempt_count`.
 pub fn upsert_bigram_stat(
     conn: &Connection,
     bigram: &str,
@@ -122,45 +154,69 @@ pub fn upsert_bigram_stat(
 ) -> Result<(), DbError> {
     let now = chrono::Utc::now().timestamp();
     conn.execute(
-        "INSERT INTO bigram_stats (bigram, error_count, attempt_count, delay_p50_ms, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO bigram_stats (bigram, error_count, attempt_count, updated_at)
+         VALUES (?1, MIN(?2, MAX(?3, 0)), ?3, ?4)
          ON CONFLICT(bigram) DO UPDATE SET
-           error_count = error_count + excluded.error_count,
+           error_count = MIN(error_count + ?2, attempt_count + excluded.attempt_count),
            attempt_count = attempt_count + excluded.attempt_count,
-           delay_p50_ms = CASE
-             WHEN delay_p50_ms IS NULL THEN excluded.delay_p50_ms
-             WHEN excluded.delay_p50_ms IS NULL THEN delay_p50_ms
-             ELSE (delay_p50_ms + excluded.delay_p50_ms) / 2.0
-           END,
            updated_at = excluded.updated_at",
-        params![
-            bigram,
-            error_delta.max(0),
-            attempt_delta,
-            delay_ms,
-            now
-        ],
+        params![bigram, error_delta.max(0), attempt_delta, now],
+    )?;
+    if let Some(d) = delay_ms.filter(|d| d.is_finite()) {
+        record_bigram_delay(conn, bigram, d)?;
+    }
+    Ok(())
+}
+
+/// Store a delay sample, keep only the most recent ones for the bigram, and
+/// refresh its p50/p95 from what's left.
+fn record_bigram_delay(conn: &Connection, bigram: &str, delay_ms: f64) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO bigram_delay_samples (bigram, delay_ms) VALUES (?1, ?2)",
+        params![bigram, delay_ms],
+    )?;
+    conn.execute(
+        "DELETE FROM bigram_delay_samples
+         WHERE bigram = ?1 AND id NOT IN (
+           SELECT id FROM bigram_delay_samples WHERE bigram = ?1 ORDER BY id DESC LIMIT ?2
+         )",
+        params![bigram, DELAY_SAMPLES_PER_BIGRAM],
+    )?;
+    let mut samples = {
+        let mut stmt =
+            conn.prepare("SELECT delay_ms FROM bigram_delay_samples WHERE bigram = ?1")?;
+        let rows = stmt.query_map([bigram], |r| r.get::<_, f64>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    samples.sort_by(f64::total_cmp);
+    conn.execute(
+        "UPDATE bigram_stats SET delay_p50_ms = ?2, delay_p95_ms = ?3 WHERE bigram = ?1",
+        params![bigram, percentile(&samples, 0.5), percentile(&samples, 0.95)],
     )?;
     Ok(())
 }
 
+/// Bigrams ranked by smoothed error rate, ignoring ones with too few attempts.
 pub fn get_top_weak_bigrams(conn: &Connection, limit: i64) -> Result<Vec<BigramStat>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT bigram, error_count, attempt_count, delay_p50_ms, delay_p95_ms
          FROM bigram_stats
-         WHERE attempt_count > 0
-         ORDER BY (CAST(error_count AS REAL) / attempt_count) DESC, error_count DESC
+         WHERE attempt_count >= ?2
+         ORDER BY (error_count + ?3) / (attempt_count + ?4) DESC, error_count DESC, bigram
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map([limit], |row| {
-        Ok(BigramStat {
-            bigram: row.get(0)?,
-            error_count: row.get(1)?,
-            attempt_count: row.get(2)?,
-            delay_p50_ms: row.get(3)?,
-            delay_p95_ms: row.get(4)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![limit, WEAK_MIN_ATTEMPTS, SMOOTHING_ERRORS, SMOOTHING_ATTEMPTS],
+        |row| {
+            Ok(BigramStat {
+                bigram: row.get(0)?,
+                error_count: row.get(1)?,
+                attempt_count: row.get(2)?,
+                delay_p50_ms: row.get(3)?,
+                delay_p95_ms: row.get(4)?,
+            })
+        },
+    )?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
@@ -179,6 +235,29 @@ pub fn get_slow_bigrams(conn: &Connection, limit: i64) -> Result<Vec<BigramStat>
             attempt_count: row.get(2)?,
             delay_p50_ms: row.get(3)?,
             delay_p95_ms: row.get(4)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+/// Most frequent typed -> intended bigram substitutions across corrections.
+pub fn get_substitution_pairs(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<SubstitutionPair>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT typed_bigram, intended_bigram, COUNT(*) AS n
+         FROM corrections
+         WHERE intended_bigram IS NOT NULL AND typed_bigram <> intended_bigram
+         GROUP BY typed_bigram, intended_bigram
+         ORDER BY n DESC, intended_bigram, typed_bigram
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], |row| {
+        Ok(SubstitutionPair {
+            typed: row.get(0)?,
+            intended: row.get(1)?,
+            count: row.get(2)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -363,6 +442,10 @@ pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
         "SELECT bigram, error_count, attempt_count, delay_p50_ms, delay_p95_ms, updated_at
          FROM bigram_stats ORDER BY bigram",
     )?;
+    let bigram_delay_samples = query_json_rows(
+        conn,
+        "SELECT bigram, delay_ms FROM bigram_delay_samples ORDER BY bigram, id",
+    )?;
     let corrections = query_json_rows(
         conn,
         "SELECT id, session_id, typed_bigram, intended_bigram, confidence, source, created_at
@@ -393,6 +476,7 @@ pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
     }
     let export = serde_json::json!({
         "bigram_stats": bigram_stats,
+        "bigram_delay_samples": bigram_delay_samples,
         "corrections": corrections,
         "drill_cards": drill_cards,
         "sessions": sessions,
@@ -408,6 +492,7 @@ pub fn delete_all_user_data(conn: &Connection) -> Result<(), DbError> {
         "DELETE FROM events;
          DELETE FROM corrections;
          DELETE FROM bigram_stats;
+         DELETE FROM bigram_delay_samples;
          DELETE FROM drill_cards;
          DELETE FROM sessions;
          VACUUM;",
@@ -577,5 +662,159 @@ mod tests {
         assert!(!v["blocklist"].as_array().unwrap().is_empty());
         assert_eq!(v["settings"][STORE_RAW_EVENTS], "false");
         assert!(v["settings"].get(TITLE_HASH_SALT).is_none());
+    }
+
+    fn stat(c: &Connection, bigram: &str) -> BigramStat {
+        c.query_row(
+            "SELECT bigram, error_count, attempt_count, delay_p50_ms, delay_p95_ms
+             FROM bigram_stats WHERE bigram = ?1",
+            [bigram],
+            |row| {
+                Ok(BigramStat {
+                    bigram: row.get(0)?,
+                    error_count: row.get(1)?,
+                    attempt_count: row.get(2)?,
+                    delay_p50_ms: row.get(3)?,
+                    delay_p95_ms: row.get(4)?,
+                })
+            },
+        )
+        .unwrap()
+    }
+
+    fn correction(typed: &str, intended: Option<&str>) -> Correction {
+        Correction {
+            session_id: "s1".into(),
+            typed_bigram: typed.into(),
+            intended_bigram: intended.map(Into::into),
+            confidence: 0.75,
+            source: "backspace".into(),
+        }
+    }
+
+    #[test]
+    fn percentile_interpolates() {
+        assert_eq!(percentile(&[], 0.5), None);
+        assert_eq!(percentile(&[7.0], 0.95), Some(7.0));
+        assert_eq!(percentile(&[100.0, 200.0], 0.5), Some(150.0));
+        let s: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert!((percentile(&s, 0.5).unwrap() - 50.5).abs() < 1e-9);
+        assert!((percentile(&s, 0.95).unwrap() - 95.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delay_p50_p95_come_from_recent_samples() {
+        let (_d, db) = open();
+        let c = db.conn();
+        // One huge outlier doesn't drag the median the way a running mean did.
+        for d in [100.0, 110.0, 120.0, 130.0, 1900.0] {
+            upsert_bigram_stat(c, "th", 0, 1, Some(d)).unwrap();
+        }
+        let s = stat(c, "th");
+        assert_eq!(s.attempt_count, 5);
+        assert_eq!(s.delay_p50_ms, Some(120.0));
+        assert!((s.delay_p95_ms.unwrap() - 1546.0).abs() < 1e-9);
+
+        // Count-only updates keep the estimate.
+        upsert_bigram_stat(c, "th", 1, 1, None).unwrap();
+        assert_eq!(stat(c, "th").delay_p50_ms, Some(120.0));
+
+        // Only the most recent samples are kept.
+        for _ in 0..DELAY_SAMPLES_PER_BIGRAM {
+            upsert_bigram_stat(c, "th", 0, 1, Some(80.0)).unwrap();
+        }
+        let s = stat(c, "th");
+        assert_eq!(s.delay_p50_ms, Some(80.0));
+        assert_eq!(s.delay_p95_ms, Some(80.0));
+        let kept: i64 = c
+            .query_row("SELECT COUNT(*) FROM bigram_delay_samples WHERE bigram = 'th'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, DELAY_SAMPLES_PER_BIGRAM);
+    }
+
+    #[test]
+    fn errors_never_exceed_attempts() {
+        let (_d, db) = open();
+        let c = db.conn();
+        upsert_bigram_stat(c, "ab", 1, 0, None).unwrap();
+        assert_eq!(stat(c, "ab").error_count, 0);
+        upsert_bigram_stat(c, "ab", 0, 2, None).unwrap();
+        upsert_bigram_stat(c, "ab", 3, 0, None).unwrap();
+        let s = stat(c, "ab");
+        assert_eq!((s.error_count, s.attempt_count), (2, 2));
+    }
+
+    #[test]
+    fn weak_bigrams_use_smoothed_rate_and_min_attempts() {
+        let (_d, db) = open();
+        let c = db.conn();
+        // (bigram, errors, attempts): raw rates 1.0, 0.75, 0.3, 0.1, 0.0
+        for (b, e, a) in [("xq", 1, 1), ("zz", 3, 4), ("th", 30, 100), ("er", 1, 10), ("in", 0, 50)] {
+            upsert_bigram_stat(c, b, 0, a, None).unwrap();
+            upsert_bigram_stat(c, b, e, 0, None).unwrap();
+        }
+        // xq/zz are under the minimum attempts; th (31/110) beats er (2/20).
+        let order: Vec<String> =
+            get_top_weak_bigrams(c, 10).unwrap().into_iter().map(|s| s.bigram).collect();
+        assert_eq!(order, ["th", "er", "in"]);
+        assert!(smoothed_error_rate(30, 100) > smoothed_error_rate(1, 10));
+
+        // A small sample with a high raw rate is ranked below a well-attested one.
+        upsert_bigram_stat(c, "qu", 0, 5, None).unwrap();
+        upsert_bigram_stat(c, "qu", 2, 0, None).unwrap(); // 3/15 = 0.2 < 31/110
+        let order: Vec<String> =
+            get_top_weak_bigrams(c, 2).unwrap().into_iter().map(|s| s.bigram).collect();
+        assert_eq!(order, ["th", "qu"]);
+    }
+
+    #[test]
+    fn substitution_pairs_are_grouped_and_counted() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "s1", "passive").unwrap();
+        for corr in [
+            correction("hr", Some("he")),
+            correction("hr", Some("he")),
+            correction("hr", Some("he")),
+            correction("tg", Some("th")),
+            correction("hw", Some("he")),
+            correction("x", None),
+            correction("ab", Some("ab")),
+        ] {
+            insert_correction(c, &corr).unwrap();
+        }
+        let pairs = get_substitution_pairs(c, 10).unwrap();
+        let sp = |t: &str, i: &str, n| SubstitutionPair { typed: t.into(), intended: i.into(), count: n };
+        assert_eq!(pairs, vec![sp("hr", "he", 3), sp("hw", "he", 1), sp("tg", "th", 1)]);
+        assert_eq!(get_substitution_pairs(c, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_003_resets_timing_and_cleans_stats() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("t.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+            conn.execute_batch(include_str!("../migrations/002_privacy_hardening.sql")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO _migrations (version) VALUES (1), (2);
+                 INSERT INTO bigram_stats (bigram, error_count, attempt_count, delay_p50_ms)
+                 VALUES ('th', 9, 4, 150.0), ('e ', 0, 3, 90.0), ('he', 1, 5, NULL);",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let c = db.conn();
+        let th = stat(c, "th");
+        assert_eq!((th.error_count, th.attempt_count, th.delay_p50_ms), (4, 4, None));
+        assert_eq!(stat(c, "he").error_count, 1);
+        let spaced: i64 = c
+            .query_row("SELECT COUNT(*) FROM bigram_stats WHERE bigram = 'e '", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spaced, 0);
+        upsert_bigram_stat(c, "th", 0, 1, Some(42.0)).unwrap();
+        assert_eq!(stat(c, "th").delay_p50_ms, Some(42.0));
     }
 }

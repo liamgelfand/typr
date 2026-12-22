@@ -1,57 +1,65 @@
-use crate::correction::{infer_corrections_from_buffer, KeyBufferEntry};
+use crate::correction::{CorrectionCandidate, Inference, Inferrer};
 use rusqlite::Connection;
 use typr_db::{queries, Correction, KeyEvent};
 
-pub fn rollup_session(conn: &Connection, session_id: &str, events: &[KeyEvent]) -> Result<(), String> {
-    let buffer: Vec<KeyBufferEntry> = events
-        .iter()
-        .filter(|e| e.event_type == "press")
-        .map(|e| KeyBufferEntry {
-            key: e.key_code.clone(),
-            ts: e.ts_monotonic,
-        })
-        .collect();
+/// Event type the capture layer uses for non-key caret moves (mouse clicks,
+/// pausing); they only break the current run.
+pub const MARKER_EVENT: &str = "marker";
 
-    let corrections = infer_corrections_from_buffer(&buffer);
-    for c in &corrections {
-        queries::insert_correction(
-            conn,
-            &Correction {
-                session_id: session_id.to_string(),
-                typed_bigram: c.typed_bigram.clone(),
-                intended_bigram: c.intended_bigram.clone(),
-                confidence: c.confidence,
-                source: c.source.clone(),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-        queries::upsert_bigram_stat(conn, &c.typed_bigram, 1, 1, None)
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Bigram timing from consecutive press events
-    let presses: Vec<_> = events
-        .iter()
-        .filter(|e| e.event_type == "press" && e.key_code.len() == 1)
-        .collect();
-
-    for window in presses.windows(2) {
-        let delay_ms = (window[1].ts_monotonic - window[0].ts_monotonic) * 1000.0;
-        if delay_ms > 0.0 && delay_ms < 5000.0 {
-            let bigram = format!("{}{}", window[0].key_code, window[1].key_code);
-            queries::upsert_bigram_stat(conn, &bigram, 0, 1, Some(delay_ms))
-                .map_err(|e| e.to_string())?;
+/// Run a batch of captured events through a session's inferrer. Whatever is
+/// still being typed stays in the inferrer for the next batch.
+pub fn infer_batch(inferrer: &mut Inferrer, events: &[KeyEvent]) -> Inference {
+    let mut out = Inference::default();
+    for e in events {
+        match e.event_type.as_str() {
+            "press" => {
+                inferrer.set_context(e.window_title_hash.as_deref(), &mut out);
+                inferrer.push(&e.key_code, e.ts_monotonic, &mut out);
+            }
+            MARKER_EVENT => inferrer.push(&e.key_code, e.ts_monotonic, &mut out),
+            _ => {}
         }
     }
-
-    Ok(())
+    out
 }
 
-pub fn rollup_practice_corrections(
+/// Roll one capture batch up into aggregates, carrying state across batches.
+pub fn rollup_batch(
     conn: &Connection,
     session_id: &str,
-    candidates: &[crate::correction::CorrectionCandidate],
+    inferrer: &mut Inferrer,
+    events: &[KeyEvent],
+) -> Result<(), String> {
+    let inference = infer_batch(inferrer, events);
+    apply_inference(conn, session_id, &inference)
+}
+
+/// Roll up a complete, self-contained list of events.
+pub fn rollup_session(conn: &Connection, session_id: &str, events: &[KeyEvent]) -> Result<(), String> {
+    let mut inferrer = Inferrer::new();
+    let mut inference = infer_batch(&mut inferrer, events);
+    inferrer.finish(&mut inference);
+    apply_inference(conn, session_id, &inference)
+}
+
+/// Persist inferred corrections and bigram attempts. A correction is an error
+/// on the bigram the user meant, plus the typed -> intended substitution.
+pub fn apply_inference(conn: &Connection, session_id: &str, inference: &Inference) -> Result<(), String> {
+    if inference.attempts.is_empty() && inference.corrections.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    record_corrections(&tx, session_id, &inference.corrections)?;
+    for a in &inference.attempts {
+        queries::upsert_bigram_stat(&tx, &a.bigram, 0, 1, a.delay_ms).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn record_corrections(
+    conn: &Connection,
+    session_id: &str,
+    candidates: &[CorrectionCandidate],
 ) -> Result<(), String> {
     for c in candidates {
         queries::insert_correction(
@@ -66,8 +74,17 @@ pub fn rollup_practice_corrections(
         )
         .map_err(|e| e.to_string())?;
 
-        queries::upsert_bigram_stat(conn, &c.typed_bigram, 1, 1, None)
-            .map_err(|e| e.to_string())?;
+        if let Some(intended) = &c.intended_bigram {
+            queries::upsert_bigram_stat(conn, intended, 1, 1, None).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
+}
+
+pub fn rollup_practice_corrections(
+    conn: &Connection,
+    session_id: &str,
+    candidates: &[CorrectionCandidate],
+) -> Result<(), String> {
+    record_corrections(conn, session_id, candidates)
 }
