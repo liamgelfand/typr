@@ -626,8 +626,7 @@ pub fn export_csv(conn: &Connection, kind: &str) -> Result<String, DbError> {
         other => return Err(DbError::Other(format!("unknown CSV export: {other}"))),
     };
     let mut out = String::from(header);
-    out.push_str("
-");
+    out.push('\n');
     let mut stmt = conn.prepare(sql)?;
     let cols = stmt.column_count();
     let mut rows = stmt.query([])?;
@@ -636,8 +635,7 @@ pub fn export_csv(conn: &Connection, kind: &str) -> Result<String, DbError> {
             .map(|i| row.get_ref(i).map(csv_value))
             .collect::<Result<_, _>>()?;
         out.push_str(&fields.join(","));
-        out.push_str("
-");
+        out.push('\n');
     }
     Ok(out)
 }
@@ -1048,17 +1046,14 @@ l2\"");
         upsert_bigram_stat(c, "th", 1, 2, None).unwrap();
         upsert_bigram_stat(c, "a,", 0, 1, None).unwrap();
         let csv = export_csv(c, "bigram_stats").unwrap();
-        let mut lines = csv.split("
-");
+        let mut lines = csv.split("\n");
         assert_eq!(
             lines.next().unwrap(),
             "bigram,error_count,attempt_count,delay_p50_ms,delay_p95_ms,updated_at"
         );
-        assert!(csv.contains("
-th,1,2,,,"));
+        assert!(csv.contains("\nth,1,2,,,"));
         assert!(csv.contains("\"a,\",0,1"));
-        assert!(csv.ends_with("
-"));
+        assert!(csv.ends_with('\n'));
         assert!(export_csv(c, "corrections").unwrap().starts_with("id,session_id"));
         assert!(export_csv(c, "sessions").unwrap().starts_with("id,started_at"));
         assert!(export_csv(c, "events").is_err());
