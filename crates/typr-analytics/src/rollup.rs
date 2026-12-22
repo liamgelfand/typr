@@ -48,12 +48,20 @@ pub fn apply_inference(conn: &Connection, session_id: &str, inference: &Inferenc
     if inference.attempts.is_empty() && inference.corrections.is_empty() {
         return Ok(());
     }
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    record_corrections(&tx, session_id, &inference.corrections)?;
+    // Join the caller's transaction if there is one (SQLite can't nest BEGIN).
+    let tx = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    record_corrections(conn, session_id, &inference.corrections)?;
     for a in &inference.attempts {
-        queries::upsert_bigram_stat(&tx, &a.bigram, 0, 1, a.delay_ms).map_err(|e| e.to_string())?;
+        queries::upsert_bigram_stat(conn, &a.bigram, 0, 1, a.delay_ms).map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    match tx {
+        Some(tx) => tx.commit().map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
 }
 
 fn record_corrections(

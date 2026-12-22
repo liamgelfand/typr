@@ -6,6 +6,53 @@ use tauri::Manager;
 use typr_db::queries;
 
 const RAW_EVENT_PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+#[cfg(desktop)]
+const TRAY_ID: &str = "main";
+
+/// Tray menu items whose text tracks capture state.
+#[cfg(desktop)]
+struct TrayMenu {
+    pause: tauri::menu::MenuItem<tauri::Wry>,
+}
+
+/// Sync the tray tooltip and Pause/Resume item with capture state. Call after
+/// any start/stop/pause change (menu, hotkey or UI), without holding the
+/// capture lock.
+#[cfg(desktop)]
+pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let status = state.capture.lock().as_ref().map(|h| h.is_paused());
+    let tooltip = match status {
+        Some(false) => "Typr — recording",
+        Some(true) => "Typr — paused",
+        None => "Typr — stopped",
+    };
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+    if let Some(menu) = app.try_state::<TrayMenu>() {
+        let text = if status == Some(true) { "Resume capture" } else { "Pause capture" };
+        let _ = menu.pause.set_text(text);
+        let _ = menu.pause.set_enabled(status.is_some());
+    }
+}
+
+#[cfg(not(desktop))]
+pub(crate) fn refresh_tray(_app: &tauri::AppHandle) {}
+
+/// Pause or resume capture if it's running.
+pub(crate) fn toggle_pause(app: &tauri::AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        let guard = state.capture.lock();
+        if let Some(handle) = guard.as_ref() {
+            handle.set_paused(!handle.is_paused());
+        }
+    }
+    refresh_tray(app);
+}
 
 #[cfg(desktop)]
 fn on_pause_hotkey(
@@ -17,12 +64,7 @@ fn on_pause_hotkey(
     if event.state != ShortcutState::Pressed {
         return;
     }
-    let state = app.state::<AppState>();
-    let guard = state.capture.lock();
-    if let Some(handle) = guard.as_ref() {
-        let paused = !handle.is_paused();
-        handle.set_paused(paused);
-    }
+    toggle_pause(app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -108,9 +150,11 @@ pub fn run() {
                         .on_shortcut("CmdOrCtrl+Shift+P", on_pause_hotkey);
                 }
 
-                let pause = MenuItem::with_id(app, "pause", "Toggle pause", true, None::<&str>)?;
+                let show = MenuItem::with_id(app, "show", "Open Typr", true, None::<&str>)?;
+                let pause = MenuItem::with_id(app, "pause", "Pause capture", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Typr", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&pause, &quit])?;
+                let menu = Menu::with_items(app, &[&show, &pause, &quit])?;
+                app.manage(TrayMenu { pause: pause.clone() });
 
                 // Square Forest Ink icon for tray (rounded icon stays on the window).
                 let tray_icon = match tauri::image::Image::from_bytes(include_bytes!(
@@ -123,30 +167,50 @@ pub fn run() {
                     }
                 };
 
-                let _tray = TrayIconBuilder::new()
+                let _tray = TrayIconBuilder::with_id(TRAY_ID)
                     .icon(tray_icon)
                     .menu(&menu)
-                    .tooltip("Typr — recording")
                     .on_menu_event(|app, event| {
                         match event.id.as_ref() {
-                            "pause" => {
-                                let state = app.state::<AppState>();
-                                let guard = state.capture.lock();
-                                if let Some(handle) = guard.as_ref() {
-                                    let paused = !handle.is_paused();
-                                    handle.set_paused(paused);
+                            "show" => {
+                                if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.show();
+                                    let _ = window.unminimize();
+                                    let _ = window.set_focus();
                                 }
                             }
+                            "pause" => toggle_pause(app),
                             "quit" => {
+                                // Flush and end the session before exiting;
+                                // capture_enabled is kept, so it resumes on
+                                // next launch.
+                                let handle = app.state::<AppState>().capture.lock().take();
+                                if let Some(mut handle) = handle {
+                                    handle.stop();
+                                }
                                 app.exit(0);
                             }
                             _ => {}
                         }
                     })
                     .build(app)?;
+                refresh_tray(app.handle());
             }
 
             Ok(())
+        })
+        // While capture is on, closing the window hides it to the tray so
+        // capture keeps running; "Quit Typr" in the tray exits.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let capturing = window
+                    .try_state::<AppState>()
+                    .is_some_and(|s| s.capture.lock().is_some());
+                if capturing && cfg!(desktop) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_onboarding_complete,

@@ -84,9 +84,10 @@ pub fn insert_events_batch(conn: &Connection, events: &[KeyEvent]) -> Result<(),
     if events.is_empty() {
         return Ok(());
     }
-    let tx = conn.unchecked_transaction()?;
+    // Join the caller's transaction if there is one (SQLite can't nest BEGIN).
+    let tx = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "INSERT INTO events (session_id, key_code, event_type, ts_monotonic, app_bundle, window_title_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
@@ -101,7 +102,9 @@ pub fn insert_events_batch(conn: &Connection, events: &[KeyEvent]) -> Result<(),
             ])?;
         }
     }
-    tx.commit()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(())
 }
 

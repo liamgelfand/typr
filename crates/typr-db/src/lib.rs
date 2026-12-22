@@ -20,6 +20,9 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        // The UI and the capture flush thread each hold a connection; wait
+        // briefly for the other's write instead of failing with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
         migrations::run(&conn)?;
         Ok(Self { conn })
     }
