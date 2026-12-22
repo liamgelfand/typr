@@ -261,22 +261,33 @@ pub fn upsert_drill_card(conn: &Connection, card: &DrillCard) -> Result<(), DbEr
     Ok(())
 }
 
+fn map_drill_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<DrillCard> {
+    Ok(DrillCard {
+        id: row.get(0)?,
+        prompt: row.get(1)?,
+        target_keys: row.get(2)?,
+        ease: row.get(3)?,
+        interval_days: row.get(4)?,
+        repetitions: row.get(5)?,
+        due_at: row.get(6)?,
+    })
+}
+
 pub fn get_due_drill_cards(conn: &Connection, now: i64) -> Result<Vec<DrillCard>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, prompt, target_keys, ease, interval_days, repetitions, due_at
          FROM drill_cards WHERE due_at <= ?1 ORDER BY due_at ASC",
     )?;
-    let rows = stmt.query_map([now], |row| {
-        Ok(DrillCard {
-            id: row.get(0)?,
-            prompt: row.get(1)?,
-            target_keys: row.get(2)?,
-            ease: row.get(3)?,
-            interval_days: row.get(4)?,
-            repetitions: row.get(5)?,
-            due_at: row.get(6)?,
-        })
-    })?;
+    let rows = stmt.query_map([now], map_drill_card)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+pub fn get_all_drill_cards(conn: &Connection) -> Result<Vec<DrillCard>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, prompt, target_keys, ease, interval_days, repetitions, due_at
+         FROM drill_cards ORDER BY due_at ASC",
+    )?;
+    let rows = stmt.query_map([], map_drill_card)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 

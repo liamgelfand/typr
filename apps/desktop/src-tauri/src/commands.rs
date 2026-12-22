@@ -265,6 +265,11 @@ pub fn get_due_drills(state: State<'_, AppState>) -> Result<Vec<DrillCard>, Stri
 }
 
 #[tauri::command]
+pub fn get_all_drill_cards(state: State<'_, AppState>) -> Result<Vec<DrillCard>, String> {
+    queries::get_all_drill_cards(state.db.lock().conn()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn save_drill_cards(state: State<'_, AppState>, cards: Vec<DrillCard>) -> Result<(), String> {
     for card in cards {
         queries::upsert_drill_card(state.db.lock().conn(), &card).map_err(|e| e.to_string())?;
