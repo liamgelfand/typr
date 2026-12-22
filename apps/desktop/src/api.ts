@@ -28,6 +28,7 @@ export const api = {
   recordTyping: (run: TypingRun) =>
     invoke<TypingStats>("record_typing", { run }),
   getDueDrills: () => invoke<DrillCard[]>("get_due_drills"),
+  getAllDrillCards: () => invoke<DrillCard[]>("get_all_drill_cards"),
   saveDrillCards: (cards: DrillCard[]) =>
     invoke<void>("save_drill_cards", { cards }),
   getEventCount: () => invoke<number>("get_event_count"),

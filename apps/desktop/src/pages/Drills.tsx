@@ -16,19 +16,33 @@ export function Drills() {
   const [index, setIndex] = useState(0);
   const [stats, setStats] = useState<TypingStats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [nextDue, setNextDue] = useState<number | null>(null);
   const advanceRef = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     let due = await api.getDueDrills();
+    let upcoming: number | null = null;
     if (due.length === 0) {
-      const profile = await api.getErrorProfile();
-      const generated = generateDrillsFromWeakBigrams(profile.weak_bigrams);
-      if (generated.length > 0) {
-        await api.saveDrillCards(generated);
-        due = generated;
+      // Only create cards for bigrams without one; saving a generated card
+      // for an existing id would overwrite its SM-2 schedule.
+      const [profile, existing] = await Promise.all([
+        api.getErrorProfile(),
+        api.getAllDrillCards(),
+      ]);
+      const known = new Set(existing.map((c) => c.id));
+      const fresh = generateDrillsFromWeakBigrams(profile.weak_bigrams).filter(
+        (c) => !known.has(c.id)
+      );
+      if (fresh.length > 0) {
+        await api.saveDrillCards(fresh);
+        due = fresh;
+      }
+      if (existing.length > 0) {
+        upcoming = Math.min(...existing.map((c) => c.due_at));
       }
     }
+    setNextDue(upcoming);
     setCards(due);
     setIndex(0);
     setStats(null);
@@ -45,12 +59,12 @@ export function Drills() {
   const advance = useCallback(() => {
     if (advanceRef.current) window.clearTimeout(advanceRef.current);
     setStats(null);
-    setIndex((i) => {
-      if (i + 1 < cards.length) return i + 1;
+    if (index + 1 < cards.length) {
+      setIndex(index + 1);
+    } else {
       load();
-      return 0;
-    });
-  }, [cards.length, load]);
+    }
+  }, [cards.length, index, load]);
 
   const onComplete = useCallback(
     async (res: TypingRunResult) => {
@@ -85,15 +99,16 @@ export function Drills() {
         <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-10 text-center">
           <p style={{ color: "var(--text-primary)" }}>No drills due right now.</p>
           <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
-            Drills are generated from your weak bigrams. Do a few Practice rounds
-            (or let passive capture build a profile), then come back.
+            {nextDue !== null
+              ? `Next drill due ${new Date(nextDue * 1000).toLocaleString()}.`
+              : "Drills are generated from your weak bigrams. Do a few Practice rounds (or let passive capture build a profile), then come back."}
           </p>
           <button
             onClick={load}
             className="mt-6 rounded-xl px-5 py-2.5 text-sm font-semibold transition hover:opacity-90"
             style={{ background: "var(--accent)", color: "var(--bg-base)" }}
           >
-            Generate from profile
+            Check again
           </button>
         </div>
       </div>

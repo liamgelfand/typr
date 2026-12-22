@@ -57,6 +57,10 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
+      - name: Frontend tests
+        working-directory: apps/desktop
+        run: npm test
+
   tauri-build:
     needs: [rust, frontend]
     strategy:

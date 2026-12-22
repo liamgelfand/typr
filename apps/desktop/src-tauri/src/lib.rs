@@ -146,6 +146,7 @@ pub fn run() {
             commands::delete_all_data,
             commands::record_typing,
             commands::get_due_drills,
+            commands::get_all_drill_cards,
             commands::save_drill_cards,
             commands::get_event_count,
         ])
