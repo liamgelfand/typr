@@ -33,6 +33,9 @@ pub struct TypingRun {
     pub duration_ms: f64,
     pub keystrokes: i64,
     pub misses: Vec<TypingMiss>,
+    /// Practice mode (e.g. "adaptive"), if the caller knows it.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -151,6 +154,29 @@ pub fn get_error_profile(state: State<'_, AppState>) -> Result<ErrorProfile, Str
 }
 
 #[tauri::command]
+pub fn get_run_history(
+    state: State<'_, AppState>,
+    days: i64,
+) -> Result<Vec<queries::RunRecord>, String> {
+    queries::get_run_history(state.db.lock().conn(), days, chrono::Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_daily_summary(
+    state: State<'_, AppState>,
+    days: i64,
+) -> Result<Vec<queries::DailySummary>, String> {
+    queries::get_daily_summary(state.db.lock().conn(), days, chrono::Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_key_stats(state: State<'_, AppState>) -> Result<Vec<queries::KeyStat>, String> {
+    queries::get_key_stats(state.db.lock().conn()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_sessions(state: State<'_, AppState>) -> Result<Vec<typr_db::SessionSummary>, String> {
     queries::get_recent_sessions(state.db.lock().conn(), 30).map_err(|e| e.to_string())
 }
@@ -261,6 +287,13 @@ fn compute_stats(
 pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<TypingStats, String> {
     let session_kind = if run.kind == "drill" { "drill" } else { "practice" };
     let session_id = Uuid::new_v4().to_string();
+    let errors = distinct_error_count(&run.misses);
+    let (wpm, accuracy) = compute_stats(
+        run.target.chars().count(),
+        run.duration_ms,
+        run.keystrokes,
+        run.misses.len() as i64,
+    );
 
     {
         let db = state.db.lock();
@@ -301,16 +334,24 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
             }
         }
 
+        queries::insert_run(
+            conn,
+            &queries::RunRecord {
+                session_id: session_id.clone(),
+                kind: session_kind.to_string(),
+                started_at: chrono::Utc::now().timestamp() - (run.duration_ms / 1000.0) as i64,
+                wpm,
+                accuracy,
+                errors,
+                keystrokes: run.keystrokes,
+                duration_ms: run.duration_ms,
+                mode: run.mode.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
         queries::end_session(conn, &session_id).map_err(|e| e.to_string())?;
     }
-
-    let errors = distinct_error_count(&run.misses);
-    let (wpm, accuracy) = compute_stats(
-        run.target.chars().count(),
-        run.duration_ms,
-        run.keystrokes,
-        run.misses.len() as i64,
-    );
 
     Ok(TypingStats {
         wpm,

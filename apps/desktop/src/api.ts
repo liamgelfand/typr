@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CaptureStatus,
+  DailySummary,
   DrillCard,
   ErrorProfile,
+  KeyStat,
+  RunRecord,
   SessionSummary,
   TypingRun,
   TypingStats,
@@ -18,6 +21,10 @@ export const api = {
   getCaptureStatus: () => invoke<CaptureStatus>("get_capture_status"),
   getErrorProfile: () => invoke<ErrorProfile>("get_error_profile"),
   getSessions: () => invoke<SessionSummary[]>("get_sessions"),
+  getRunHistory: (days: number) => invoke<RunRecord[]>("get_run_history", { days }),
+  getDailySummary: (days: number) =>
+    invoke<DailySummary[]>("get_daily_summary", { days }),
+  getKeyStats: () => invoke<KeyStat[]>("get_key_stats"),
   getBlocklist: () => invoke<string[]>("get_blocklist"),
   addBlocklist: (pattern: string) =>
     invoke<void>("add_blocklist_pattern", { pattern }),
