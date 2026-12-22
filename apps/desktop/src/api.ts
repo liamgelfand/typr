@@ -32,4 +32,7 @@ export const api = {
   saveDrillCards: (cards: DrillCard[]) =>
     invoke<void>("save_drill_cards", { cards }),
   getEventCount: () => invoke<number>("get_event_count"),
+  getStoreRawEvents: () => invoke<boolean>("get_store_raw_events"),
+  setStoreRawEvents: (enabled: boolean) =>
+    invoke<void>("set_store_raw_events", { enabled }),
 };

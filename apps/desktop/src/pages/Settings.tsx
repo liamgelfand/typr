@@ -10,11 +10,18 @@ export function Settings() {
   const [newPattern, setNewPattern] = useState("");
   const [exportJson, setExportJson] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [storeRaw, setStoreRaw] = useState(false);
 
   useEffect(() => {
     api.getCaptureStatus().then(setCapture);
     api.getBlocklist().then(setBlocklist);
+    api.getStoreRawEvents().then(setStoreRaw);
   }, []);
+
+  async function toggleStoreRaw() {
+    await api.setStoreRawEvents(!storeRaw);
+    setStoreRaw(await api.getStoreRawEvents());
+  }
 
   async function toggleCapture() {
     if (capture?.running) {
@@ -76,6 +83,7 @@ export function Settings() {
     if (confirm("Delete all local Typr data? This cannot be undone.")) {
       await api.deleteAllData();
       setExportJson(null);
+      setCapture(await api.getCaptureStatus());
       setBlocklist(await api.getBlocklist());
     }
   }
@@ -129,6 +137,17 @@ export function Settings() {
               : "Recording. Pause quickly with the sidebar control or your global hotkey (Ctrl/Cmd+Shift+P)."}
           </p>
         )}
+        <div className="mt-4 flex items-center justify-between gap-4">
+          <div>
+            <p className="text-sm font-medium">Keep raw keystroke log</p>
+            <p className="text-xs mt-0.5" style={{ color: "var(--text-secondary)" }}>
+              Off by default: Typr keeps only aggregate stats. When on, the
+              ordered key log is stored for 7 days, then deleted. Turning it
+              off deletes it immediately.
+            </p>
+          </div>
+          <Toggle on={storeRaw} onClick={toggleStoreRaw} />
+        </div>
       </Section>
 
       <Section title="App blocklist">
@@ -176,8 +195,8 @@ export function Settings() {
 
       <Section title="Your data">
         <p className="mb-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-          Export everything Typr has learned. Bigram stats, sessions and your
-          blocklist as a single JSON file. It never leaves this device unless
+          Export everything Typr has learned. Bigram stats, corrections, drill
+          cards, sessions, your blocklist and settings as a single JSON file. It never leaves this device unless
           you share it.
         </p>
         <div className="flex flex-wrap gap-2">

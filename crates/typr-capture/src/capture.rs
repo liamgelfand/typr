@@ -39,6 +39,7 @@ impl CaptureHandle {
         let db = Database::open(&config.db_path).map_err(|e| e.to_string())?;
         queries::create_session(db.conn(), &config.session_id, "passive")
             .map_err(|e| e.to_string())?;
+        let salt = queries::get_or_create_title_hash_salt(db.conn()).map_err(|e| e.to_string())?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(Mutex::new(Vec::with_capacity(BATCH_SIZE)));
@@ -48,7 +49,7 @@ impl CaptureHandle {
             events_buffered: 0,
             session_id: Some(config.session_id.clone()),
         }));
-        let privacy = Arc::new(Mutex::new(PrivacyFilter::new(blocklist)));
+        let privacy = Arc::new(Mutex::new(PrivacyFilter::new(blocklist, salt)));
 
         let stop_listen = stop.clone();
         let buffer_listen = buffer.clone();
@@ -140,11 +141,16 @@ fn flush_buffer(
         buf.drain(..).collect()
     };
     if let Ok(db) = Database::open(db_path) {
-        let _ = queries::insert_events_batch(db.conn(), &batch);
+        // Only aggregates are persisted by default: the ordered keylog is
+        // rolled up in memory and dropped. Users can opt in to keeping it.
+        if queries::store_raw_events_enabled(db.conn()).unwrap_or(false) {
+            let _ = queries::insert_events_batch(db.conn(), &batch);
+        }
         // Feed the analytics pipeline so passive typing actually updates the
         // error profile (backspace-correction inference + bigram timing).
         if let Some(first) = batch.first() {
             let _ = typr_analytics::rollup_session(db.conn(), &first.session_id, &batch);
+            let _ = queries::add_session_key_count(db.conn(), &first.session_id, batch.len() as i64);
         }
     }
     state.lock().events_buffered = buffer.lock().len();
@@ -170,12 +176,15 @@ fn run_listen(
         };
 
         let title = active_window_title();
-        if !privacy.lock().should_capture(title.as_deref()) {
-            return;
-        }
+        let title_hash = {
+            let filter = privacy.lock();
+            if !filter.should_capture(title.as_deref()) {
+                return;
+            }
+            title.as_deref().map(|t| filter.hash_title(t))
+        };
 
         let key_str = key_to_string(key);
-        let title_hash = title.as_ref().map(|t| PrivacyFilter::hash_title(t));
 
         buffer.lock().push(KeyEvent {
             session_id: session_id.clone(),

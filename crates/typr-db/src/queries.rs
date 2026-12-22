@@ -50,6 +50,11 @@ pub struct SessionSummary {
     pub event_count: i64,
 }
 
+pub const STORE_RAW_EVENTS: &str = "store_raw_events";
+pub const RAW_EVENTS_RETENTION_DAYS: &str = "raw_events_retention_days";
+pub const DEFAULT_RAW_EVENTS_RETENTION_DAYS: i64 = 7;
+pub const TITLE_HASH_SALT: &str = "title_hash_salt";
+
 pub fn create_session(conn: &Connection, id: &str, session_type: &str) -> Result<(), DbError> {
     let now = chrono::Utc::now().timestamp();
     conn.execute(
@@ -217,10 +222,47 @@ pub fn remove_blocklist_pattern(conn: &Connection, pattern: &str) -> Result<(), 
     Ok(())
 }
 
+/// Add `n` captured keystrokes to a session's aggregate count.
+pub fn add_session_key_count(conn: &Connection, session_id: &str, n: i64) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sessions SET key_count = key_count + ?1 WHERE id = ?2",
+        params![n, session_id],
+    )?;
+    Ok(())
+}
+
+/// Whether the user opted in to keeping the raw, ordered key event log.
+pub fn store_raw_events_enabled(conn: &Connection) -> Result<bool, DbError> {
+    Ok(get_setting(conn, STORE_RAW_EVENTS)?.as_deref() == Some("true"))
+}
+
+/// Enforce the raw event retention policy. With `store_raw_events` off, every
+/// raw event is deleted; otherwise events older than
+/// `raw_events_retention_days` (default 7) are. Returns rows deleted.
+pub fn purge_raw_events(conn: &Connection) -> Result<usize, DbError> {
+    if !store_raw_events_enabled(conn)? {
+        return Ok(conn.execute("DELETE FROM events", [])?);
+    }
+    let days = get_setting(conn, RAW_EVENTS_RETENTION_DAYS)?
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|d| *d >= 0)
+        .unwrap_or(DEFAULT_RAW_EVENTS_RETENTION_DAYS);
+    let cutoff = chrono::Utc::now().timestamp() - days * 86_400;
+    Ok(conn.execute("DELETE FROM events WHERE created_at < ?1", [cutoff])?)
+}
+
+/// The per-install salt for window-title hashes, created if missing.
+pub fn get_or_create_title_hash_salt(conn: &Connection) -> Result<String, DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, lower(hex(randomblob(16))))",
+        [TITLE_HASH_SALT],
+    )?;
+    Ok(get_setting(conn, TITLE_HASH_SALT)?.unwrap_or_default())
+}
+
 pub fn get_recent_sessions(conn: &Connection, limit: i64) -> Result<Vec<SessionSummary>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.started_at, s.ended_at, s.session_type,
-                (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) as event_count
+        "SELECT s.id, s.started_at, s.ended_at, s.session_type, s.key_count
          FROM sessions s
          ORDER BY s.started_at DESC
          LIMIT ?1",
@@ -291,14 +333,71 @@ pub fn get_all_drill_cards(conn: &Connection) -> Result<Vec<DrillCard>, DbError>
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
+/// Run `sql` and turn each row into a JSON object keyed by column name.
+fn query_json_rows(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value>, DbError> {
+    use rusqlite::types::ValueRef;
+    let mut stmt = conn.prepare(sql)?;
+    let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let rows = stmt.query_map([], |row| {
+        let mut obj = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let v = match row.get_ref(i)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(n) => n.into(),
+                ValueRef::Real(f) => f.into(),
+                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+                ValueRef::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>().into(),
+            };
+            obj.insert(name.clone(), v);
+        }
+        Ok(serde_json::Value::Object(obj))
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+/// Everything Typr has learned, as JSON. Raw key events are deliberately not
+/// included, and neither is the title-hash salt.
 pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
-    let bigrams = get_top_weak_bigrams(conn, 1000)?;
-    let sessions = get_recent_sessions(conn, 1000)?;
+    let bigram_stats = query_json_rows(
+        conn,
+        "SELECT bigram, error_count, attempt_count, delay_p50_ms, delay_p95_ms, updated_at
+         FROM bigram_stats ORDER BY bigram",
+    )?;
+    let corrections = query_json_rows(
+        conn,
+        "SELECT id, session_id, typed_bigram, intended_bigram, confidence, source, created_at
+         FROM corrections ORDER BY id",
+    )?;
+    let drill_cards = query_json_rows(
+        conn,
+        "SELECT id, prompt, target_keys, ease, interval_days, repetitions, due_at, created_at
+         FROM drill_cards ORDER BY due_at",
+    )?;
+    let sessions = query_json_rows(
+        conn,
+        "SELECT id, started_at, ended_at, session_type, key_count
+         FROM sessions ORDER BY started_at",
+    )?;
     let blocklist = get_blocklist(conn)?;
+    let mut settings = serde_json::Map::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM settings WHERE key <> ?1 ORDER BY key")?;
+        let rows = stmt.query_map([TITLE_HASH_SALT], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (k, v) = r?;
+            settings.insert(k, v.into());
+        }
+    }
     let export = serde_json::json!({
-        "bigram_stats": bigrams,
+        "bigram_stats": bigram_stats,
+        "corrections": corrections,
+        "drill_cards": drill_cards,
         "sessions": sessions,
         "blocklist": blocklist,
+        "settings": settings,
         "exported_at": chrono::Utc::now().timestamp(),
     });
     Ok(serde_json::to_string_pretty(&export)?)
@@ -316,7 +415,167 @@ pub fn delete_all_user_data(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Total captured keystrokes, from per-session aggregates (raw events are not
+/// kept by default).
 pub fn event_count(conn: &Connection) -> Result<i64, DbError> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    let count: i64 =
+        conn.query_row("SELECT COALESCE(SUM(key_count), 0) FROM sessions", [], |r| r.get(0))?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    fn open() -> (tempdir::Dir, Database) {
+        let dir = tempdir::Dir::new();
+        let db = Database::open(dir.path().join("t.db")).unwrap();
+        (dir, db)
+    }
+
+    /// Minimal self-cleaning temp dir (avoids a dev-dependency).
+    mod tempdir {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        pub struct Dir(PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                let p = std::env::temp_dir().join(format!(
+                    "typr-db-test-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::SeqCst)
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn event(session_id: &str) -> KeyEvent {
+        KeyEvent {
+            session_id: session_id.into(),
+            key_code: "a".into(),
+            event_type: "press".into(),
+            ts_monotonic: 0.0,
+            app_bundle: None,
+            window_title_hash: None,
+        }
+    }
+
+    #[test]
+    fn fresh_db_defaults() {
+        let (_d, db) = open();
+        let c = db.conn();
+        assert_eq!(get_setting(c, STORE_RAW_EVENTS).unwrap().as_deref(), Some("false"));
+        assert_eq!(get_setting(c, RAW_EVENTS_RETENTION_DAYS).unwrap().as_deref(), Some("7"));
+        let salt = get_setting(c, TITLE_HASH_SALT).unwrap().unwrap();
+        assert_eq!(salt.len(), 32);
+        assert_eq!(get_or_create_title_hash_salt(c).unwrap(), salt);
+    }
+
+    #[test]
+    fn migration_002_purges_existing_events_once_and_backfills_counts() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("t.db");
+        {
+            // Simulate a pre-002 database.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO _migrations (version) VALUES (1);",
+            )
+            .unwrap();
+            create_session(&conn, "s1", "passive").unwrap();
+            insert_events_batch(&conn, &[event("s1"), event("s1"), event("s1")]).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(event_count(db.conn()).unwrap(), 3);
+        assert_eq!(get_recent_sessions(db.conn(), 10).unwrap()[0].event_count, 3);
+
+        // Re-opening must not run 002 again (opted-in raw events survive).
+        set_setting(db.conn(), STORE_RAW_EVENTS, "true").unwrap();
+        insert_events_batch(db.conn(), &[event("s1")]).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn purge_raw_events_respects_opt_in_and_retention() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "s1", "passive").unwrap();
+        insert_events_batch(c, &[event("s1"), event("s1")]).unwrap();
+        // Make one event 8 days old.
+        c.execute(
+            "UPDATE events SET created_at = strftime('%s','now') - 8*86400 WHERE id = (SELECT MIN(id) FROM events)",
+            [],
+        )
+        .unwrap();
+
+        set_setting(c, STORE_RAW_EVENTS, "true").unwrap();
+        assert_eq!(purge_raw_events(c).unwrap(), 1);
+        assert_eq!(purge_raw_events(c).unwrap(), 0);
+
+        set_setting(c, STORE_RAW_EVENTS, "false").unwrap();
+        assert_eq!(purge_raw_events(c).unwrap(), 1);
+    }
+
+    #[test]
+    fn export_is_complete_and_excludes_salt() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "s1", "practice").unwrap();
+        add_session_key_count(c, "s1", 5).unwrap();
+        // More than the old 1000-row cap, including rows with zero attempts.
+        for i in 0..1100 {
+            upsert_bigram_stat(c, &format!("b{i}"), 0, i64::from(i % 2), None).unwrap();
+        }
+        insert_correction(
+            c,
+            &Correction {
+                session_id: "s1".into(),
+                typed_bigram: "teh".into(),
+                intended_bigram: Some("the".into()),
+                confidence: 1.0,
+                source: "practice".into(),
+            },
+        )
+        .unwrap();
+        upsert_drill_card(
+            c,
+            &DrillCard {
+                id: "d1".into(),
+                prompt: "the".into(),
+                target_keys: "th".into(),
+                ease: 2.5,
+                interval_days: 0,
+                repetitions: 0,
+                due_at: 0,
+            },
+        )
+        .unwrap();
+
+        let v: serde_json::Value = serde_json::from_str(&export_all_json(c).unwrap()).unwrap();
+        assert_eq!(v["bigram_stats"].as_array().unwrap().len(), 1100);
+        assert_eq!(v["corrections"][0]["intended_bigram"], "the");
+        assert_eq!(v["drill_cards"][0]["id"], "d1");
+        assert_eq!(v["sessions"][0]["key_count"], 5);
+        assert!(!v["blocklist"].as_array().unwrap().is_empty());
+        assert_eq!(v["settings"][STORE_RAW_EVENTS], "false");
+        assert!(v["settings"].get(TITLE_HASH_SALT).is_none());
+    }
 }

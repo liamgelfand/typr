@@ -5,6 +5,8 @@ use state::{db_dir, AppState};
 use tauri::Manager;
 use typr_db::queries;
 
+const RAW_EVENT_PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 #[cfg(desktop)]
 fn on_pause_hotkey(
     app: &tauri::AppHandle,
@@ -41,7 +43,23 @@ pub fn run() {
 
     builder
         .setup(|app| {
-            let state = AppState::new(db_path)?;
+            let state = AppState::new(db_path.clone())?;
+            // Enforce raw event retention now and hourly (separate connection,
+            // like the capture flush thread, so the UI's lock isn't contended).
+            if let Err(e) = queries::purge_raw_events(state.db.lock().conn()) {
+                eprintln!("typr: raw event purge failed: {e}");
+            }
+            std::thread::spawn(move || loop {
+                std::thread::sleep(RAW_EVENT_PURGE_INTERVAL);
+                match typr_db::Database::open(&db_path) {
+                    Ok(db) => {
+                        if let Err(e) = queries::purge_raw_events(db.conn()) {
+                            eprintln!("typr: raw event purge failed: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("typr: raw event purge could not open db: {e}"),
+                }
+            });
             app.manage(state);
 
             // Passive capture runs automatically (consent is collected during
@@ -149,6 +167,8 @@ pub fn run() {
             commands::get_all_drill_cards,
             commands::save_drill_cards,
             commands::get_event_count,
+            commands::get_store_raw_events,
+            commands::set_store_raw_events,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

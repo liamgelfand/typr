@@ -185,7 +185,30 @@ pub fn delete_all_data(state: State<'_, AppState>) -> Result<(), String> {
     if let Some(mut handle) = guard.take() {
         handle.stop();
     }
-    queries::delete_all_user_data(state.db.lock().conn()).map_err(|e| e.to_string())
+    let db = state.db.lock();
+    queries::delete_all_user_data(db.conn()).map_err(|e| e.to_string())?;
+    // Capture was just stopped; record that so it doesn't silently restart on
+    // next launch. The blocklist is intentionally kept.
+    queries::set_setting(db.conn(), "capture_enabled", "false").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_store_raw_events(state: State<'_, AppState>) -> Result<bool, String> {
+    queries::store_raw_events_enabled(state.db.lock().conn()).map_err(|e| e.to_string())
+}
+
+/// Opt in/out of keeping the raw key event log. Opting out purges it now.
+#[tauri::command]
+pub fn set_store_raw_events(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let db = state.db.lock();
+    queries::set_setting(
+        db.conn(),
+        queries::STORE_RAW_EVENTS,
+        if enabled { "true" } else { "false" },
+    )
+    .map_err(|e| e.to_string())?;
+    queries::purge_raw_events(db.conn()).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn is_bigram_char(c: char) -> bool {
