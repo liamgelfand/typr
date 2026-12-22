@@ -3,11 +3,12 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_privacy_hardening.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_bigram_timing_samples.sql");
 
 /// Ordered schema migrations. Each runs exactly once; the highest applied
 /// version is tracked in `_migrations`. Never edit an entry once shipped —
 /// append a new one instead.
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_001), (2, MIGRATION_002)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_001), (2, MIGRATION_002), (3, MIGRATION_003)];
 
 pub fn run(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(

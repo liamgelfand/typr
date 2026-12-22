@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use typr_analytics::{Inferrer, MARKER_EVENT, WORD_DELETE_KEY};
 use typr_db::{queries, Database, KeyEvent};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(3);
@@ -30,6 +31,10 @@ pub struct CaptureHandle {
     buffer: Arc<Mutex<Vec<KeyEvent>>>,
     state: Arc<Mutex<CaptureState>>,
     privacy: Arc<Mutex<PrivacyFilter>>,
+    /// Passive-inference state carried across flush batches.
+    inferrer: Arc<Mutex<Inferrer>>,
+    /// Origin of `ts_monotonic` for every event in this session.
+    started: Instant,
     db_path: std::path::PathBuf,
     session_id: String,
 }
@@ -50,6 +55,10 @@ impl CaptureHandle {
             session_id: Some(config.session_id.clone()),
         }));
         let privacy = Arc::new(Mutex::new(PrivacyFilter::new(blocklist, salt)));
+        let inferrer = Arc::new(Mutex::new(Inferrer::new()));
+        // Anchor timestamps to capture start so deltas between keystrokes are
+        // meaningful (the old `Instant::now().elapsed()` was always ~0).
+        let started = Instant::now();
 
         let stop_listen = stop.clone();
         let buffer_listen = buffer.clone();
@@ -66,20 +75,23 @@ impl CaptureHandle {
                 privacy_listen,
                 session_id_listen,
                 db_path_listen,
+                started,
             );
         });
 
         let stop_flush = stop.clone();
         let buffer_flush = buffer.clone();
         let state_flush = state.clone();
+        let inferrer_flush = inferrer.clone();
+        let session_id_flush = config.session_id.clone();
         let db_path_flush = config.db_path.clone();
 
         let flush_thread = thread::spawn(move || {
             while !stop_flush.load(Ordering::SeqCst) {
                 thread::sleep(FLUSH_INTERVAL);
-                flush_buffer(&db_path_flush, &buffer_flush, &state_flush);
+                flush_buffer(&db_path_flush, &buffer_flush, &state_flush, &inferrer_flush, &session_id_flush, false);
             }
-            flush_buffer(&db_path_flush, &buffer_flush, &state_flush);
+            flush_buffer(&db_path_flush, &buffer_flush, &state_flush, &inferrer_flush, &session_id_flush, false);
         });
 
         Ok(Self {
@@ -89,6 +101,8 @@ impl CaptureHandle {
             buffer,
             state,
             privacy,
+            inferrer,
+            started,
             db_path: config.db_path,
             session_id: config.session_id,
         })
@@ -99,7 +113,8 @@ impl CaptureHandle {
         if let Some(t) = self.flush_thread.take() {
             let _ = t.join();
         }
-        flush_buffer(&self.db_path, &self.buffer, &self.state);
+        // Last batch, then commit the word still being typed.
+        flush_buffer(&self.db_path, &self.buffer, &self.state, &self.inferrer, &self.session_id, true);
         if let Ok(db) = Database::open(&self.db_path) {
             let _ = queries::end_session(db.conn(), &self.session_id);
         }
@@ -113,6 +128,9 @@ impl CaptureHandle {
     pub fn set_paused(&self, paused: bool) {
         self.privacy.lock().set_paused(paused);
         self.state.lock().paused = paused;
+        // Keys typed while paused are never seen, so don't let inference
+        // stitch the text on either side of the pause together.
+        self.buffer.lock().push(marker_event(&self.session_id, "Pause", self.started));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -128,29 +146,51 @@ impl CaptureHandle {
     }
 }
 
+fn marker_event(session_id: &str, name: &str, started: Instant) -> KeyEvent {
+    KeyEvent {
+        session_id: session_id.to_string(),
+        key_code: name.into(),
+        event_type: MARKER_EVENT.into(),
+        ts_monotonic: started.elapsed().as_secs_f64(),
+        app_bundle: None,
+        window_title_hash: None,
+    }
+}
+
+/// Roll the buffered batch up into aggregates. `finish` also commits what the
+/// inferrer is still holding (end of session).
 fn flush_buffer(
     db_path: &std::path::Path,
     buffer: &Arc<Mutex<Vec<KeyEvent>>>,
     state: &Arc<Mutex<CaptureState>>,
+    inferrer: &Arc<Mutex<Inferrer>>,
+    session_id: &str,
+    finish: bool,
 ) {
-    let batch: Vec<KeyEvent> = {
-        let mut buf = buffer.lock();
-        if buf.is_empty() {
-            return;
-        }
-        buf.drain(..).collect()
-    };
+    // Hold the inferrer across drain + rollup so concurrent flushes (the
+    // flush thread and `stop`) feed it batches in order.
+    let mut inferrer = inferrer.lock();
+    let batch: Vec<KeyEvent> = buffer.lock().drain(..).collect();
+    if batch.is_empty() && !finish {
+        return;
+    }
     if let Ok(db) = Database::open(db_path) {
+        let presses: Vec<KeyEvent> =
+            batch.iter().filter(|e| e.event_type == "press").cloned().collect();
         // Only aggregates are persisted by default: the ordered keylog is
         // rolled up in memory and dropped. Users can opt in to keeping it.
-        if queries::store_raw_events_enabled(db.conn()).unwrap_or(false) {
-            let _ = queries::insert_events_batch(db.conn(), &batch);
+        if !presses.is_empty() && queries::store_raw_events_enabled(db.conn()).unwrap_or(false) {
+            let _ = queries::insert_events_batch(db.conn(), &presses);
         }
         // Feed the analytics pipeline so passive typing actually updates the
         // error profile (backspace-correction inference + bigram timing).
-        if let Some(first) = batch.first() {
-            let _ = typr_analytics::rollup_session(db.conn(), &first.session_id, &batch);
-            let _ = queries::add_session_key_count(db.conn(), &first.session_id, batch.len() as i64);
+        let mut inference = typr_analytics::infer_batch(&mut inferrer, &batch);
+        if finish {
+            inferrer.finish(&mut inference);
+        }
+        let _ = typr_analytics::apply_inference(db.conn(), session_id, &inference);
+        if !presses.is_empty() {
+            let _ = queries::add_session_key_count(db.conn(), session_id, presses.len() as i64);
         }
     }
     state.lock().events_buffered = buffer.lock().len();
@@ -163,16 +203,26 @@ fn run_listen(
     privacy: Arc<Mutex<PrivacyFilter>>,
     session_id: String,
     _db_path: std::path::PathBuf,
+    started: Instant,
 ) -> Result<(), String> {
-    // Anchor timestamps to capture start so deltas between keystrokes are
-    // meaningful (the old `Instant::now().elapsed()` was always ~0).
-    let started = Instant::now();
+    let mut mods = Modifiers::default();
     let callback = move |event: rdev::Event| {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let EventType::KeyPress(key) = event.event_type else {
-            return;
+        // Track modifiers even while paused so they're never stuck "held".
+        mods.update(&event.event_type);
+        let key = match event.event_type {
+            EventType::KeyPress(key) => key,
+            EventType::ButtonPress(_) => {
+                // A click may move the caret; inference must not pair keys
+                // typed on either side of it.
+                if !privacy.lock().is_paused() {
+                    buffer.lock().push(marker_event(&session_id, "MouseClick", started));
+                }
+                return;
+            }
+            _ => return,
         };
 
         let title = active_window_title();
@@ -184,7 +234,7 @@ fn run_listen(
             title.as_deref().map(|t| filter.hash_title(t))
         };
 
-        let key_str = key_to_string(key);
+        let key_str = key_to_string(key, &mods);
 
         buffer.lock().push(KeyEvent {
             session_id: session_id.clone(),
@@ -204,8 +254,64 @@ fn active_window_title() -> Option<String> {
     active_win_pos_rs::get_active_window().ok().map(|w| w.title)
 }
 
-fn key_to_string(key: Key) -> String {
+/// Modifier keys currently held, tracked from press/release events.
+#[derive(Debug, Default)]
+struct Modifiers {
+    held: Vec<Key>,
+}
+
+impl Modifiers {
+    fn update(&mut self, event: &EventType) {
+        match *event {
+            EventType::KeyPress(k) if is_modifier(k) && !self.held.contains(&k) => self.held.push(k),
+            EventType::KeyRelease(k) => self.held.retain(|&h| h != k),
+            _ => {}
+        }
+    }
+
+    fn shift(&self) -> bool {
+        self.held.iter().any(|k| matches!(k, Key::ShiftLeft | Key::ShiftRight))
+    }
+
+    /// Ctrl/Alt/Meta: the key is a shortcut, not text.
+    fn chord(&self) -> bool {
+        self.held.iter().any(|k| {
+            matches!(
+                k,
+                Key::ControlLeft | Key::ControlRight | Key::Alt | Key::AltGr | Key::MetaLeft | Key::MetaRight
+            )
+        })
+    }
+}
+
+fn is_modifier(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::Alt
+            | Key::AltGr
+            | Key::MetaLeft
+            | Key::MetaRight
+    )
+}
+
+/// Name a key press the way `typr_analytics::Inferrer` expects: single
+/// letters/digits for text, `" "` for space, and anything that isn't plain
+/// text (punctuation, shortcuts, navigation) as a named key that breaks runs.
+fn key_to_string(key: Key, mods: &Modifiers) -> String {
+    if mods.chord() && !is_modifier(key) {
+        // Shortcuts aren't typing (and Ctrl+C mustn't be logged as "c").
+        // Ctrl/Alt+Backspace deletes a whole word.
+        return if key == Key::Backspace { WORD_DELETE_KEY.into() } else { "Chord".into() };
+    }
     if let Some(c) = key_to_char(key) {
+        // Shift+digit types a symbol, not the digit.
+        if mods.shift() && c.is_ascii_digit() {
+            return "Symbol".into();
+        }
         return c.to_string();
     }
     match key {
@@ -266,5 +372,37 @@ fn key_to_char(key: Key) -> Option<char> {
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(mods: &Modifiers, key: Key) -> String {
+        key_to_string(key, mods)
+    }
+
+    #[test]
+    fn key_names_follow_modifiers() {
+        let mut mods = Modifiers::default();
+        assert_eq!(name(&mods, Key::KeyA), "a");
+        assert_eq!(name(&mods, Key::Num1), "1");
+        assert_eq!(name(&mods, Key::Space), " ");
+        assert_eq!(name(&mods, Key::Comma), "Comma");
+
+        mods.update(&EventType::KeyPress(Key::ShiftLeft));
+        assert_eq!(name(&mods, Key::KeyA), "a");
+        assert_eq!(name(&mods, Key::Num1), "Symbol");
+        mods.update(&EventType::KeyRelease(Key::ShiftLeft));
+
+        mods.update(&EventType::KeyPress(Key::ControlLeft));
+        mods.update(&EventType::KeyPress(Key::ControlLeft)); // auto-repeat
+        assert_eq!(name(&mods, Key::Backspace), WORD_DELETE_KEY);
+        assert_eq!(name(&mods, Key::KeyC), "Chord");
+        assert_eq!(name(&mods, Key::ControlLeft), "ControlLeft");
+        mods.update(&EventType::KeyRelease(Key::ControlLeft));
+        assert_eq!(name(&mods, Key::Backspace), "Backspace");
+        assert_eq!(name(&mods, Key::KeyC), "c");
     }
 }

@@ -20,6 +20,10 @@ pub struct TypingMiss {
     pub prev: Option<String>,
     pub expected: String,
     pub typed: String,
+    /// Position in the target. Several misses at one position are one error
+    /// for that bigram.
+    #[serde(default)]
+    pub index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +145,9 @@ fn capture_status_from_guard(guard: &parking_lot::MutexGuard<Option<typr_capture
 pub fn get_error_profile(state: State<'_, AppState>) -> Result<ErrorProfile, String> {
     let weak = queries::get_top_weak_bigrams(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
     let slow = queries::get_slow_bigrams(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
-    Ok(ErrorProfile::from_db_stats(weak, slow, vec![]))
+    let substitutions =
+        queries::get_substitution_pairs(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
+    Ok(ErrorProfile::from_db_stats(weak, slow, substitutions))
 }
 
 #[tauri::command]
@@ -238,6 +244,9 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
             }
         }
 
+        // Every miss is kept as a correction, but a bigram gets at most one
+        // error per target position (it was only attempted once there).
+        let mut errored_positions = std::collections::HashSet::new();
         for m in &run.misses {
             let intended_bigram = m.prev.as_ref().map(|p| format!("{}{}", p, m.expected));
             let typed_bigram = format!("{}{}", m.prev.clone().unwrap_or_default(), m.typed);
@@ -252,7 +261,8 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
                 },
             )
             .map_err(|e| e.to_string())?;
-            if let Some(intended) = intended_bigram {
+            let first_at_position = m.index.is_none_or(|i| errored_positions.insert(i));
+            if let Some(intended) = intended_bigram.filter(|_| first_at_position) {
                 queries::upsert_bigram_stat(conn, &intended, 1, 0, None)
                     .map_err(|e| e.to_string())?;
             }

@@ -1,17 +1,14 @@
 use serde::{Deserialize, Serialize};
-use typr_db::BigramStat;
+use typr_db::{queries::smoothed_error_rate, BigramStat};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubstitutionPair {
-    pub typed: String,
-    pub intended: String,
-    pub count: i64,
-}
+pub use typr_db::SubstitutionPair;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeakBigram {
     pub bigram: String,
     pub error_rate: f64,
+    /// Rate shrunk towards a prior; what `weak_bigrams` is ordered by.
+    pub smoothed_error_rate: f64,
     pub error_count: i64,
     pub attempt_count: i64,
 }
@@ -38,6 +35,7 @@ impl ErrorProfile {
                 } else {
                     0.0
                 },
+                smoothed_error_rate: smoothed_error_rate(s.error_count, s.attempt_count),
                 error_count: s.error_count,
                 attempt_count: s.attempt_count,
             })

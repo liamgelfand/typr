@@ -15,6 +15,8 @@ export interface BigramStat {
 export interface WeakBigram {
   bigram: string;
   error_rate: number;
+  /** Error rate shrunk towards a prior; `weak_bigrams` is ordered by this. */
+  smoothed_error_rate: number;
   error_count: number;
   attempt_count: number;
 }
