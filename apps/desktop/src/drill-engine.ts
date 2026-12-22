@@ -1,3 +1,4 @@
+import { QUOTES } from "./quotes";
 import type { DrillCard, TypingMiss, WeakBigram } from "./types";
 
 // A bank of common English words. Practice and drills are always built from
@@ -28,13 +29,18 @@ function usableBigrams(weak: WeakBigram[]): string[] {
   return weak.map((w) => w.bigram.toLowerCase()).filter((bg) => /^[a-z]{2}$/.test(bg));
 }
 
-export type PracticeMode = "words" | "capitals" | "numbers" | "code";
+export type PracticeMode = "words" | "capitals" | "numbers" | "code" | "quote" | "timed";
+
+/** Time limits (seconds) offered by timed mode. */
+export const TIMED_DURATIONS = [15, 30, 60] as const;
 
 export const PRACTICE_MODES: { id: PracticeMode; label: string }[] = [
   { id: "words", label: "Words" },
   { id: "capitals", label: "Capitals + punctuation" },
   { id: "numbers", label: "Numbers" },
   { id: "code", label: "Code symbols" },
+  { id: "quote", label: "Quotes" },
+  { id: "timed", label: "Timed test" },
 ];
 
 /** Symbols used by the code mode. */
@@ -124,6 +130,7 @@ export function generatePracticeText(
   words = 14,
   mode: PracticeMode = "words"
 ): string {
+  if (mode === "quote") return randItem(QUOTES);
   const focus = usableBigrams(weak).slice(0, 6);
   if (mode === "capitals") return capitalsLine(focus, words);
 

@@ -60,6 +60,15 @@ export interface TypingRun {
   misses: TypingMiss[];
 }
 
+export interface DailyProgress {
+  goal_minutes: number;
+  today_minutes: number;
+  current_streak: number;
+  best_streak: number;
+}
+
+export type CsvKind = "bigram_stats" | "corrections" | "sessions";
+
 export interface TypingStats {
   wpm: number;
   accuracy: number;

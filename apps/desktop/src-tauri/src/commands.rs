@@ -301,7 +301,10 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
             }
         }
 
-        queries::end_session(conn, &session_id).map_err(|e| e.to_string())?;
+        // Backdate the start so the session spans the time actually spent
+        // typing; the daily goal sums these durations.
+        let secs = (run.duration_ms / 1000.0).clamp(0.0, 3600.0) as i64;
+        queries::end_session_after(conn, &session_id, secs).map_err(|e| e.to_string())?;
     }
 
     let errors = distinct_error_count(&run.misses);
@@ -317,6 +320,51 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
         accuracy,
         errors,
     })
+}
+
+/// Settings the UI may read/write through `get_setting`/`set_setting`.
+const UI_SETTINGS: &[&str] = &[queries::DAILY_GOAL_MINUTES];
+
+fn check_ui_setting(key: &str) -> Result<(), String> {
+    if UI_SETTINGS.contains(&key) {
+        Ok(())
+    } else {
+        Err(format!("setting not accessible: {key}"))
+    }
+}
+
+#[tauri::command]
+pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+    check_ui_setting(&key)?;
+    queries::get_setting(state.db.lock().conn(), &key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+    check_ui_setting(&key)?;
+    if key == queries::DAILY_GOAL_MINUTES {
+        match value.parse::<i64>() {
+            Ok(m) if (1..=600).contains(&m) => {}
+            _ => return Err("daily goal must be 1-600 minutes".into()),
+        }
+    }
+    queries::set_setting(state.db.lock().conn(), &key, &value).map_err(|e| e.to_string())
+}
+
+/// Practiced minutes today plus current/best streak (local days).
+#[tauri::command]
+pub fn get_daily_progress(state: State<'_, AppState>) -> Result<queries::DailyProgress, String> {
+    use chrono::Offset;
+    let now = chrono::Local::now();
+    let offset = now.offset().fix().local_minus_utc() as i64;
+    queries::get_daily_progress(state.db.lock().conn(), now.timestamp(), offset)
+        .map_err(|e| e.to_string())
+}
+
+/// One table as CSV: "bigram_stats", "corrections" or "sessions".
+#[tauri::command]
+pub fn export_csv(state: State<'_, AppState>, kind: String) -> Result<String, String> {
+    queries::export_csv(state.db.lock().conn(), &kind).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -360,6 +408,13 @@ mod tests {
     fn errors_dedupe_by_position() {
         let m = [miss(Some(1)), miss(Some(1)), miss(Some(2)), miss(None), miss(None)];
         assert_eq!(distinct_error_count(&m), 4);
+    }
+
+    #[test]
+    fn only_whitelisted_settings_are_accessible() {
+        assert!(check_ui_setting("daily_goal_minutes").is_ok());
+        assert!(check_ui_setting("title_hash_salt").is_err());
+        assert!(check_ui_setting("capture_enabled").is_err());
     }
 
     #[test]

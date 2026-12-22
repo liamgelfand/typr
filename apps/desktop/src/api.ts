@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CaptureStatus,
+  CsvKind,
+  DailyProgress,
   DrillCard,
   ErrorProfile,
   SessionSummary,
@@ -31,6 +33,11 @@ export const api = {
   getAllDrillCards: () => invoke<DrillCard[]>("get_all_drill_cards"),
   saveDrillCards: (cards: DrillCard[]) =>
     invoke<void>("save_drill_cards", { cards }),
+  getSetting: (key: string) => invoke<string | null>("get_setting", { key }),
+  setSetting: (key: string, value: string) =>
+    invoke<void>("set_setting", { key, value }),
+  getDailyProgress: () => invoke<DailyProgress>("get_daily_progress"),
+  exportCsv: (kind: CsvKind) => invoke<string>("export_csv", { kind }),
   getEventCount: () => invoke<number>("get_event_count"),
   getStoreRawEvents: () => invoke<boolean>("get_store_raw_events"),
   setStoreRawEvents: (enabled: boolean) =>
