@@ -8,27 +8,50 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../api";
-import { KeyboardHeatmap } from "../components/KeyboardHeatmap";
-import type { CaptureStatus, ErrorProfile, SessionSummary } from "../types";
+import { KeyboardHeatmap, useKeyboardLayout } from "../components/KeyboardHeatmap";
+import { TrendChart } from "../components/TrendChart";
+import { fingerSummary, worstKeys } from "../keyboard";
+import { RANGES, personalBest, type RangeDays } from "../trends";
+import type {
+  CaptureStatus,
+  DailySummary,
+  ErrorProfile,
+  KeyStat,
+  RunRecord,
+  SessionSummary,
+} from "../types";
 
 export function Dashboard() {
   const [capture, setCapture] = useState<CaptureStatus | null>(null);
   const [profile, setProfile] = useState<ErrorProfile | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [eventCount, setEventCount] = useState(0);
+  const [keyStats, setKeyStats] = useState<KeyStat[]>([]);
+  const [range, setRange] = useState<RangeDays>(30);
+  const [daily, setDaily] = useState<DailySummary[]>([]);
+  const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [layout, setLayout] = useKeyboardLayout();
 
   useEffect(() => {
     load();
     const id = setInterval(load, 5000);
     return () => clearInterval(id);
-  }, []);
+  }, [range]);
 
   async function load() {
     setCapture(await api.getCaptureStatus());
     setProfile(await api.getErrorProfile());
     setSessions(await api.getSessions());
     setEventCount(await api.getEventCount());
+    setKeyStats(await api.getKeyStats());
+    setDaily(await api.getDailySummary(range));
+    setRuns(await api.getRunHistory(range));
   }
+
+  const best = personalBest(runs);
+  const worst = worstKeys(keyStats);
+  const fingers = fingerSummary(keyStats, layout);
+  const maxFingerRate = Math.max(0.01, ...fingers.map((f) => f.errorRate));
 
   const slowData =
     profile?.slow_bigrams
@@ -74,12 +97,127 @@ export function Dashboard() {
         <Kpi label="Sessions" value={practiceCount.toString()} />
       </div>
 
+      <Card
+        title="Progress"
+        hint="Daily average speed and accuracy from your Practice and Drill rounds. Best values are the highest single round in the selected range."
+      >
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex gap-1.5">
+            {RANGES.map((r) => (
+              <button
+                key={r}
+                onClick={() => setRange(r)}
+                aria-pressed={range === r}
+                className="rounded-lg border px-3 py-1 text-xs font-medium"
+                style={{
+                  borderColor: "var(--border-strong)",
+                  background: range === r ? "var(--accent-bg)" : "transparent",
+                  color: range === r ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                {r}d
+              </button>
+            ))}
+          </div>
+          <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+            {best
+              ? `Personal best: ${best.wpm.toFixed(0)} WPM · ${best.accuracy.toFixed(1)}% accuracy`
+              : "Personal best: —"}
+          </p>
+        </div>
+        <div className="grid gap-5 lg:grid-cols-2">
+          <div>
+            <p className="mb-1 text-xs uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+              WPM
+            </p>
+            <TrendChart days={daily} pick={(d) => d.avg_wpm} unit="WPM" color="#22c55e" decimals={1} />
+          </div>
+          <div>
+            <p className="mb-1 text-xs uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+              Accuracy (%)
+            </p>
+            <TrendChart
+              days={daily}
+              pick={(d) => d.avg_accuracy}
+              unit="%"
+              color="#38bdf8"
+              bounds={{ max: 100 }}
+              decimals={1}
+            />
+          </div>
+        </div>
+      </Card>
+
+      <div className="grid gap-5 lg:grid-cols-2">
+        <Card
+          title="Worst keys"
+          hint="Keys you miss most, using the second key of each letter-pair you've attempted. Needs at least 5 attempts."
+        >
+          {worst.length === 0 ? (
+            <Empty>No problem keys yet — keep practicing.</Empty>
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {worst.map((k) => (
+                <div
+                  key={k.key}
+                  className="flex items-center justify-between rounded-xl border border-white/5 bg-white/5 px-3 py-2 text-sm"
+                >
+                  <span className="font-mono text-base" style={{ color: "var(--accent)" }}>
+                    {k.key}
+                  </span>
+                  <span className="text-right text-xs" style={{ color: "var(--text-muted)" }}>
+                    <span className="block font-semibold" style={{ color: "var(--char-error)" }}>
+                      {((k.errors / k.attempts) * 100).toFixed(0)}% missed
+                    </span>
+                    {k.errors} of {k.attempts}
+                    {k.avg_delay_ms != null && ` · ${Math.round(k.avg_delay_ms)} ms`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="By finger"
+          hint="Keys grouped by the finger that normally types them on the selected layout."
+        >
+          {keyStats.length === 0 ? (
+            <Empty>Finger stats appear once you have some typing history.</Empty>
+          ) : (
+            <div className="space-y-1.5">
+              {fingers.map((f) => (
+                <div key={f.finger} className="flex items-center gap-3 text-xs">
+                  <span className="w-16 shrink-0" style={{ color: "var(--text-secondary)" }}>
+                    {f.finger}
+                  </span>
+                  <div className="h-2 flex-1 rounded-full" style={{ background: "var(--bg-subtle)" }}>
+                    <div
+                      className="h-2 rounded-full"
+                      style={{
+                        width: `${(f.errorRate / maxFingerRate) * 100}%`,
+                        background: "var(--char-error)",
+                      }}
+                    />
+                  </div>
+                  <span className="w-28 shrink-0 text-right tabular-nums" style={{ color: "var(--text-muted)" }}>
+                    {f.attempts === 0
+                      ? "—"
+                      : `${(f.errorRate * 100).toFixed(0)}% · ${f.avgDelayMs != null ? Math.round(f.avgDelayMs) + " ms" : "n/a"}`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </div>
+
       <div className="grid gap-5 lg:grid-cols-2">
         <Card
           title="Error heatmap"
-          hint="Each key is shaded by how often it shows up in the letter-pairs you mistype. Hover any key to see its miss rate and the exact pairs behind it."
+          hint="Each key is shaded by how often you miss it when you press it (a miss on a letter-pair counts against its second key). Hover any key for its attempts, misses and average delay."
         >
-          <KeyboardHeatmap bigrams={profile?.weak_bigrams ?? []} />
+          <KeyboardHeatmap keyStats={keyStats} layout={layout} onLayoutChange={setLayout} />
         </Card>
 
         <Card title="Slowest bigrams (p50 delay)">

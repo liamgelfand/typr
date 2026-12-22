@@ -461,6 +461,11 @@ pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
         "SELECT id, started_at, ended_at, session_type, key_count
          FROM sessions ORDER BY started_at",
     )?;
+    let runs = query_json_rows(
+        conn,
+        "SELECT id, session_id, kind, started_at, wpm, accuracy, errors, keystrokes, duration_ms, mode
+         FROM runs ORDER BY id",
+    )?;
     let blocklist = get_blocklist(conn)?;
     let mut settings = serde_json::Map::new();
     {
@@ -480,6 +485,7 @@ pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
         "corrections": corrections,
         "drill_cards": drill_cards,
         "sessions": sessions,
+        "runs": runs,
         "blocklist": blocklist,
         "settings": settings,
         "exported_at": chrono::Utc::now().timestamp(),
@@ -494,6 +500,7 @@ pub fn delete_all_user_data(conn: &Connection) -> Result<(), DbError> {
          DELETE FROM bigram_stats;
          DELETE FROM bigram_delay_samples;
          DELETE FROM drill_cards;
+         DELETE FROM runs;
          DELETE FROM sessions;
          VACUUM;",
     )?;
@@ -506,6 +513,126 @@ pub fn event_count(conn: &Connection) -> Result<i64, DbError> {
     let count: i64 =
         conn.query_row("SELECT COALESCE(SUM(key_count), 0) FROM sessions", [], |r| r.get(0))?;
     Ok(count)
+}
+
+/// One completed practice/drill round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub session_id: String,
+    pub kind: String,
+    pub started_at: i64,
+    pub wpm: f64,
+    pub accuracy: f64,
+    pub errors: i64,
+    pub keystrokes: i64,
+    pub duration_ms: f64,
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailySummary {
+    pub date: String,
+    pub avg_wpm: f64,
+    pub avg_accuracy: f64,
+    pub runs: i64,
+    pub minutes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyStat {
+    pub key: String,
+    pub attempts: i64,
+    pub errors: i64,
+    pub avg_delay_ms: Option<f64>,
+}
+
+pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO runs (session_id, kind, started_at, wpm, accuracy, errors, keystrokes, duration_ms, mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            r.session_id,
+            r.kind,
+            r.started_at,
+            r.wpm,
+            r.accuracy,
+            r.errors,
+            r.keystrokes,
+            r.duration_ms,
+            r.mode
+        ],
+    )?;
+    Ok(())
+}
+
+/// Runs from the last `days` days (relative to `now`), oldest first.
+pub fn get_run_history(conn: &Connection, days: i64, now: i64) -> Result<Vec<RunRecord>, DbError> {
+    let since = now - days.max(0) * 86_400;
+    let mut stmt = conn.prepare(
+        "SELECT session_id, kind, started_at, wpm, accuracy, errors, keystrokes, duration_ms, mode
+         FROM runs WHERE started_at >= ?1 ORDER BY started_at, id",
+    )?;
+    let rows = stmt.query_map([since], |row| {
+        Ok(RunRecord {
+            session_id: row.get(0)?,
+            kind: row.get(1)?,
+            started_at: row.get(2)?,
+            wpm: row.get(3)?,
+            accuracy: row.get(4)?,
+            errors: row.get(5)?,
+            keystrokes: row.get(6)?,
+            duration_ms: row.get(7)?,
+            mode: row.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Per-local-day averages over the last `days` days, oldest first.
+pub fn get_daily_summary(
+    conn: &Connection,
+    days: i64,
+    now: i64,
+) -> Result<Vec<DailySummary>, DbError> {
+    let since = now - days.max(0) * 86_400;
+    let mut stmt = conn.prepare(
+        "SELECT date(started_at, 'unixepoch', 'localtime') AS d,
+                AVG(wpm), AVG(accuracy), COUNT(*), SUM(duration_ms) / 60000.0
+         FROM runs WHERE started_at >= ?1 GROUP BY d ORDER BY d",
+    )?;
+    let rows = stmt.query_map([since], |row| {
+        Ok(DailySummary {
+            date: row.get(0)?,
+            avg_wpm: row.get(1)?,
+            avg_accuracy: row.get(2)?,
+            runs: row.get(3)?,
+            minutes: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Per-character stats derived from bigram stats: a bigram's attempts, errors
+/// and delay are attributed to its second character (the key being pressed).
+/// Delay is the attempt-weighted mean of the bigram p50s.
+pub fn get_key_stats(conn: &Connection) -> Result<Vec<KeyStat>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT substr(bigram, 2, 1) AS k,
+                SUM(attempt_count), SUM(error_count),
+                SUM(delay_p50_ms * attempt_count)
+                    / NULLIF(SUM(CASE WHEN delay_p50_ms IS NOT NULL THEN attempt_count END), 0)
+         FROM bigram_stats WHERE length(bigram) = 2
+         GROUP BY k ORDER BY k",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(KeyStat {
+            key: row.get(0)?,
+            attempts: row.get(1)?,
+            errors: row.get(2)?,
+            avg_delay_ms: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 #[cfg(test)]
@@ -816,5 +943,84 @@ mod tests {
         assert_eq!(spaced, 0);
         upsert_bigram_stat(c, "th", 0, 1, Some(42.0)).unwrap();
         assert_eq!(stat(c, "th").delay_p50_ms, Some(42.0));
+    }
+
+    fn run(session: &str, started_at: i64, wpm: f64, accuracy: f64) -> RunRecord {
+        RunRecord {
+            session_id: session.into(),
+            kind: "practice".into(),
+            started_at,
+            wpm,
+            accuracy,
+            errors: 1,
+            keystrokes: 50,
+            duration_ms: 60_000.0,
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn migration_004_creates_runs_table() {
+        let (_d, db) = open();
+        let v: i64 = db
+            .conn()
+            .query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 4);
+        assert!(get_run_history(db.conn(), 30, 1_000_000).unwrap().is_empty());
+        assert!(get_daily_summary(db.conn(), 30, 1_000_000).unwrap().is_empty());
+        assert!(get_key_stats(db.conn()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_history_and_daily_summary_respect_window() {
+        let (_d, db) = open();
+        let c = db.conn();
+        let now = 100 * 86_400 + 43_200;
+        for s in ["a", "b", "c", "d"] {
+            create_session(c, s, "practice").unwrap();
+        }
+        insert_run(c, &run("a", now - 40 * 86_400, 10.0, 90.0)).unwrap();
+        insert_run(c, &run("b", now - 3_600, 40.0, 100.0)).unwrap();
+        insert_run(c, &run("c", now - 1_800, 60.0, 90.0)).unwrap();
+        insert_run(c, &run("d", now - 5 * 86_400, 20.0, 80.0)).unwrap();
+
+        let hist = get_run_history(c, 30, now).unwrap();
+        assert_eq!(hist.iter().map(|r| r.wpm).collect::<Vec<_>>(), vec![20.0, 40.0, 60.0]);
+        assert_eq!(get_run_history(c, 90, now).unwrap().len(), 4);
+
+        let daily = get_daily_summary(c, 30, now).unwrap();
+        assert_eq!(daily.len(), 2);
+        let last = daily.last().unwrap();
+        assert_eq!(last.runs, 2);
+        assert_eq!(last.avg_wpm, 50.0);
+        assert_eq!(last.avg_accuracy, 95.0);
+        assert_eq!(last.minutes, 2.0);
+        assert!(daily[0].date < last.date);
+    }
+
+    #[test]
+    fn delete_all_removes_runs() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "a", "practice").unwrap();
+        insert_run(c, &run("a", 1_000, 30.0, 95.0)).unwrap();
+        delete_all_user_data(c).unwrap();
+        assert!(get_run_history(c, 100_000, 2_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_stats_aggregate_by_second_char() {
+        let (_d, db) = open();
+        let c = db.conn();
+        upsert_bigram_stat(c, "th", 1, 4, Some(100.0)).unwrap();
+        upsert_bigram_stat(c, "eh", 0, 4, Some(200.0)).unwrap();
+        upsert_bigram_stat(c, "he", 2, 2, None).unwrap();
+        let stats = get_key_stats(c).unwrap();
+        let h = stats.iter().find(|k| k.key == "h").unwrap();
+        assert_eq!((h.attempts, h.errors), (8, 1));
+        assert_eq!(h.avg_delay_ms, Some(150.0));
+        let e = stats.iter().find(|k| k.key == "e").unwrap();
+        assert_eq!((e.attempts, e.errors, e.avg_delay_ms), (2, 2, None));
     }
 }

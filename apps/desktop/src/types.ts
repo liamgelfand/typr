@@ -58,6 +58,7 @@ export interface TypingRun {
   duration_ms: number;
   keystrokes: number;
   misses: TypingMiss[];
+  mode?: string;
 }
 
 export interface TypingStats {
@@ -65,3 +66,25 @@ export interface TypingStats {
   accuracy: number;
   errors: number;
 }
+
+export interface RunRecord {
+  session_id: string;
+  kind: string;
+  started_at: number;
+  wpm: number;
+  accuracy: number;
+  errors: number;
+  keystrokes: number;
+  duration_ms: number;
+  mode: string | null;
+}
+
+export interface DailySummary {
+  date: string;
+  avg_wpm: number;
+  avg_accuracy: number;
+  runs: number;
+  minutes: number;
+}
+
+export type { KeyStat } from "./keyboard";
