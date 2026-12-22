@@ -2,6 +2,8 @@ export interface CaptureStatus {
   running: boolean;
   paused: boolean;
   events_buffered: number;
+  /** Why capture isn't receiving keys (e.g. missing macOS permission). */
+  error?: string | null;
 }
 
 export interface BigramStat {
@@ -58,6 +60,7 @@ export interface TypingRun {
   duration_ms: number;
   keystrokes: number;
   misses: TypingMiss[];
+  mode?: string;
 }
 
 export interface DailyProgress {
@@ -74,3 +77,25 @@ export interface TypingStats {
   accuracy: number;
   errors: number;
 }
+
+export interface RunRecord {
+  session_id: string;
+  kind: string;
+  started_at: number;
+  wpm: number;
+  accuracy: number;
+  errors: number;
+  keystrokes: number;
+  duration_ms: number;
+  mode: string | null;
+}
+
+export interface DailySummary {
+  date: string;
+  avg_wpm: number;
+  avg_accuracy: number;
+  runs: number;
+  minutes: number;
+}
+
+export type { KeyStat } from "./keyboard";

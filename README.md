@@ -12,6 +12,18 @@ Personal typing coach that learns from your keystrokes **locally** and builds cu
 - Spaced-repetition drills (SM-2) generated and scheduled automatically from your error profile
 - Export / delete all data — nothing leaves your machine
 
+### Tray and window behavior
+
+- The tray tooltip shows the capture state: **Typr — recording**, **paused** or **stopped**.
+  The tray menu has **Open Typr**, **Pause capture / Resume capture**, and **Quit Typr**.
+  Pausing from the tray, the global hotkey (default `Ctrl/Cmd+Shift+P`) or the app all
+  update the tray.
+- While capture is on, **closing the main window hides it to the tray** and capture keeps
+  running. Use **Open Typr** to bring it back, and **Quit Typr** to exit (this flushes
+  buffered stats first). With capture off, closing the window quits the app.
+- macOS: capture needs Accessibility / Input Monitoring permission. If it's missing,
+  Settings shows the error; grant the permission, then turn capture off and on.
+
 ## Stack
 
 | Layer | Technology |

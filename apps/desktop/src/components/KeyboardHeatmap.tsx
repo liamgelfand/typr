@@ -1,56 +1,65 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { WeakBigram } from "../types";
+import {
+  LAYOUTS,
+  LAYOUT_IDS,
+  isLayoutId,
+  type KeyStat,
+  type LayoutId,
+} from "../keyboard";
 
-const ROWS = [
-  ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-  ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-  ["z", "x", "c", "v", "b", "n", "m"],
-];
+const LAYOUT_STORAGE_KEY = "typr.keyboardLayout";
+
+/** Selected keyboard layout, persisted in localStorage. */
+export function useKeyboardLayout(): [LayoutId, (l: LayoutId) => void] {
+  const [layout, setLayout] = useState<LayoutId>(() => {
+    try {
+      const v = localStorage.getItem(LAYOUT_STORAGE_KEY);
+      return isLayoutId(v) ? v : "qwerty";
+    } catch {
+      return "qwerty";
+    }
+  });
+  const update = useCallback((l: LayoutId) => {
+    setLayout(l);
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, l);
+    } catch {
+      /* storage unavailable; keep the in-memory choice */
+    }
+  }, []);
+  return [layout, update];
+}
+
+/** Keys with fewer attempts than this are not coloured (too little data). */
+const MIN_ATTEMPTS = 3;
 
 const TOOLTIP_GAP = 8;
 
 interface Props {
-  bigrams: WeakBigram[];
-}
-
-interface KeyData {
-  peakRate: number;
-  errors: number;
-  attempts: number;
-  pairs: WeakBigram[];
+  keyStats: KeyStat[];
+  layout: LayoutId;
+  onLayoutChange: (layout: LayoutId) => void;
 }
 
 interface HoverState {
   char: string;
-  data?: KeyData;
+  data?: KeyStat;
   placement: "above" | "below";
   anchor: DOMRect;
 }
 
-export function KeyboardHeatmap({ bigrams }: Props) {
+export function KeyboardHeatmap({ keyStats, layout, onLayoutChange }: Props) {
   const byChar = useMemo(() => {
-    const map: Record<string, KeyData> = {};
-    for (const b of bigrams) {
-      for (const c of new Set(b.bigram.toLowerCase())) {
-        const d =
-          map[c] ?? (map[c] = { peakRate: 0, errors: 0, attempts: 0, pairs: [] });
-        d.peakRate = Math.max(d.peakRate, b.error_rate);
-        d.errors += b.error_count;
-        d.attempts += b.attempt_count;
-        d.pairs.push(b);
-      }
-    }
-    for (const d of Object.values(map)) {
-      d.pairs.sort((a, b) => b.error_rate - a.error_rate);
-    }
+    const map: Record<string, KeyStat> = {};
+    for (const k of keyStats) map[k.key.toLowerCase()] = k;
     return map;
-  }, [bigrams]);
+  }, [keyStats]);
 
-  const maxRate = Math.max(
-    0.01,
-    ...Object.values(byChar).map((d) => d.peakRate)
-  );
+  const rateOf = (k?: KeyStat) =>
+    k && k.attempts >= MIN_ATTEMPTS ? k.errors / k.attempts : 0;
+
+  const maxRate = Math.max(0.01, ...Object.values(byChar).map(rateOf));
 
   const [hover, setHover] = useState<HoverState | null>(null);
   const anchorRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -105,13 +114,32 @@ export function KeyboardHeatmap({ bigrams }: Props) {
 
   return (
     <div className="w-full">
+      <div className="mb-2 flex justify-end">
+        <select
+          aria-label="Keyboard layout"
+          value={layout}
+          onChange={(e) => onLayoutChange(e.target.value as LayoutId)}
+          className="rounded-lg border px-2 py-1 text-xs"
+          style={{
+            borderColor: "var(--border-strong)",
+            background: "var(--bg-surface)",
+            color: "var(--text-primary)",
+          }}
+        >
+          {LAYOUT_IDS.map((id) => (
+            <option key={id} value={id}>
+              {LAYOUTS[id].label}
+            </option>
+          ))}
+        </select>
+      </div>
       <div className="overflow-x-auto">
         <div className="flex flex-col items-center gap-1.5 min-w-fit mx-auto px-2 py-2">
-          {ROWS.map((row, ri) => (
+          {LAYOUTS[layout].rows.map((row, ri) => (
             <div key={ri} className="flex gap-1.5" style={{ paddingLeft: ri * 16 }}>
               {row.map((key) => {
                 const data = byChar[key];
-                const rate = data?.peakRate ?? 0;
+                const rate = rateOf(data);
                 return (
                   <div
                     key={key}
@@ -138,8 +166,8 @@ export function KeyboardHeatmap({ bigrams }: Props) {
         </div>
       </div>
       <p className="mt-3 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-        Warmer keys show up in more of your mistyped letter-pairs. Hover a key
-        for the breakdown.
+        Warmer keys are missed more often when you press them. Hover a key for
+        the breakdown.
       </p>
       {hover &&
         createPortal(
@@ -162,7 +190,7 @@ function KeyTooltip({
   anchor,
 }: {
   char: string;
-  data?: KeyData;
+  data?: KeyStat;
   placement: "above" | "below";
   anchor: DOMRect;
 }) {
@@ -191,41 +219,28 @@ function KeyTooltip({
         </span>
         {data ? (
           <span className="text-xs" style={{ color: "var(--char-error)" }}>
-            {(data.peakRate * 100).toFixed(0)}% peak miss
+            {data.attempts > 0
+              ? ((data.errors / data.attempts) * 100).toFixed(0)
+              : 0}
+            % missed
           </span>
         ) : (
-          <span className="text-xs" style={{ color: "var(--accent)" }}>
-            clean
+          <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+            no data
           </span>
         )}
       </div>
       {data ? (
-        <>
-          <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-            {data.errors} miss{data.errors === 1 ? "" : "es"} across{" "}
-            {data.attempts} attempt{data.attempts === 1 ? "" : "s"} in pairs
-            using “{char}”.
-          </p>
-          <ul className="mt-2 space-y-1">
-            {data.pairs.slice(0, 4).map((p) => (
-              <li
-                key={p.bigram}
-                className="flex items-center justify-between text-xs"
-              >
-                <span className="font-mono" style={{ color: "var(--accent)" }}>
-                  {p.bigram}
-                </span>
-                <span style={{ color: "var(--text-muted)" }}>
-                  {(p.error_rate * 100).toFixed(0)}% · {p.error_count}/
-                  {p.attempt_count}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
+        <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+          {data.errors} miss{data.errors === 1 ? "" : "es"} in {data.attempts}{" "}
+          attempt{data.attempts === 1 ? "" : "s"}
+          {data.avg_delay_ms != null &&
+            ` · ${Math.round(data.avg_delay_ms)} ms avg delay`}
+          .
+        </p>
       ) : (
         <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-          No mistyped pairs involve this key yet. Keep typing.
+          Nothing recorded for this key yet. Keep typing.
         </p>
       )}
       <span

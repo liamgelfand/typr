@@ -35,6 +35,19 @@ versions, once.
 - Keystrokes when the active window can't be identified (capture fails closed)
 - Cloud uploads of keystroke data (no Typr server receives your typing)
 
+The active window is checked against the blocklist about every 250 ms rather
+than on every key press, and capture fails closed around those checks:
+
+- Nothing is captured until the first check after capture starts or resumes,
+  or if checks stop happening (a result older than 1 second is ignored).
+- A mouse click or Alt/Cmd/Win app switch stops capture until the window has
+  been checked again.
+- A key is only kept if the check *after* it still sees the same allowed
+  window; keys typed just before an unnoticed window switch are discarded.
+- **Pausing** capture, or changing the blocklist, discards every keystroke not
+  yet saved (roughly the last few seconds, plus anything held back after a
+  database error). A batch already being written at that moment is still saved.
+
 ## What you control
 
 - **Pause / stop capture** at any time via the tray menu or in-app controls

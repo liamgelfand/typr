@@ -1,6 +1,6 @@
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 use typr_analytics::ErrorProfile;
 use typr_db::{queries, Correction, DrillCard};
 use uuid::Uuid;
@@ -10,6 +10,8 @@ pub struct CaptureStatus {
     pub running: bool,
     pub paused: bool,
     pub events_buffered: usize,
+    /// Why capture isn't receiving keys (e.g. missing macOS permission).
+    pub error: Option<String>,
 }
 
 /// A single wrong keystroke captured during a typing run. `prev` is the
@@ -33,6 +35,9 @@ pub struct TypingRun {
     pub duration_ms: f64,
     pub keystrokes: i64,
     pub misses: Vec<TypingMiss>,
+    /// Practice mode (e.g. "adaptive"), if the caller knows it.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -87,34 +92,41 @@ pub fn ensure_capture_started(state: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn start_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
-    ensure_capture_started(&state)?;
+pub fn start_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let started = ensure_capture_started(&state);
+    crate::refresh_tray(&app);
+    started?;
     let guard = state.capture.lock();
     Ok(capture_status_from_guard(&guard))
 }
 
-#[tauri::command]
-pub fn stop_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
-    let mut guard = state.capture.lock();
-    if let Some(mut handle) = guard.take() {
+/// Stop capture and wait for its final flush. The handle is taken out of the
+/// mutex first so status polls aren't blocked meanwhile.
+fn stop_capture_handle(state: &AppState) {
+    let handle = state.capture.lock().take();
+    if let Some(mut handle) = handle {
         handle.stop();
     }
+}
+
+#[tauri::command]
+pub fn stop_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    stop_capture_handle(&state);
+    crate::refresh_tray(&app);
     queries::set_setting(state.db.lock().conn(), "capture_enabled", "false")
         .map_err(|e| e.to_string())?;
     Ok(CaptureStatus {
         running: false,
         paused: false,
         events_buffered: 0,
+        error: None,
     })
 }
 
 #[tauri::command]
-pub fn toggle_pause_capture(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+pub fn toggle_pause_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    crate::toggle_pause(&app);
     let guard = state.capture.lock();
-    if let Some(handle) = guard.as_ref() {
-        let paused = !handle.is_paused();
-        handle.set_paused(paused);
-    }
     Ok(capture_status_from_guard(&guard))
 }
 
@@ -131,12 +143,14 @@ fn capture_status_from_guard(guard: &parking_lot::MutexGuard<Option<typr_capture
             running: s.running,
             paused: s.paused,
             events_buffered: s.events_buffered,
+            error: s.error,
         }
     } else {
         CaptureStatus {
             running: false,
             paused: false,
             events_buffered: 0,
+            error: None,
         }
     }
 }
@@ -148,6 +162,29 @@ pub fn get_error_profile(state: State<'_, AppState>) -> Result<ErrorProfile, Str
     let substitutions =
         queries::get_substitution_pairs(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
     Ok(ErrorProfile::from_db_stats(weak, slow, substitutions))
+}
+
+#[tauri::command]
+pub fn get_run_history(
+    state: State<'_, AppState>,
+    days: i64,
+) -> Result<Vec<queries::RunRecord>, String> {
+    queries::get_run_history(state.db.lock().conn(), days, chrono::Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_daily_summary(
+    state: State<'_, AppState>,
+    days: i64,
+) -> Result<Vec<queries::DailySummary>, String> {
+    queries::get_daily_summary(state.db.lock().conn(), days, chrono::Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_key_stats(state: State<'_, AppState>) -> Result<Vec<queries::KeyStat>, String> {
+    queries::get_key_stats(state.db.lock().conn()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -186,11 +223,9 @@ pub fn export_data(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn delete_all_data(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.capture.lock();
-    if let Some(mut handle) = guard.take() {
-        handle.stop();
-    }
+pub fn delete_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    stop_capture_handle(&state);
+    crate::refresh_tray(&app);
     let db = state.db.lock();
     queries::delete_all_user_data(db.conn()).map_err(|e| e.to_string())?;
     // Capture was just stopped; record that so it doesn't silently restart on
@@ -261,6 +296,13 @@ fn compute_stats(
 pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<TypingStats, String> {
     let session_kind = if run.kind == "drill" { "drill" } else { "practice" };
     let session_id = Uuid::new_v4().to_string();
+    let errors = distinct_error_count(&run.misses);
+    let (wpm, accuracy) = compute_stats(
+        run.target.chars().count(),
+        run.duration_ms,
+        run.keystrokes,
+        run.misses.len() as i64,
+    );
 
     {
         let db = state.db.lock();
@@ -303,17 +345,25 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
 
         // Backdate the start so the session spans the time actually spent
         // typing; the daily goal sums these durations.
+        queries::insert_run(
+            conn,
+            &queries::RunRecord {
+                session_id: session_id.clone(),
+                kind: session_kind.to_string(),
+                started_at: chrono::Utc::now().timestamp() - (run.duration_ms / 1000.0) as i64,
+                wpm,
+                accuracy,
+                errors,
+                keystrokes: run.keystrokes,
+                duration_ms: run.duration_ms,
+                mode: run.mode.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
         let secs = (run.duration_ms / 1000.0).clamp(0.0, 3600.0) as i64;
         queries::end_session_after(conn, &session_id, secs).map_err(|e| e.to_string())?;
     }
-
-    let errors = distinct_error_count(&run.misses);
-    let (wpm, accuracy) = compute_stats(
-        run.target.chars().count(),
-        run.duration_ms,
-        run.keystrokes,
-        run.misses.len() as i64,
-    );
 
     Ok(TypingStats {
         wpm,
