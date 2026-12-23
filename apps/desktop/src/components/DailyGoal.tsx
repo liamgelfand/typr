@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { goalFraction } from "../goal";
 import type { DailyProgress } from "../types";
 
 /** Fired after a run is recorded so the ring updates without waiting for the poll. */
@@ -24,7 +25,7 @@ export function DailyGoal() {
   }, []);
 
   if (!p) return null;
-  const frac = Math.min(1, p.today_minutes / p.goal_minutes);
+  const frac = goalFraction(p.today_minutes, p.goal_minutes);
   const done = frac >= 1;
   return (
     <div

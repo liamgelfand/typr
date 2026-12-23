@@ -541,7 +541,8 @@ pub struct DailyProgress {
 /// order, duplicates allowed). The current streak is still alive if the most
 /// recent practice day is yesterday, so it doesn't reset until a day is missed.
 pub fn compute_streaks(days: &[i64], today: i64) -> (i64, i64) {
-    let mut d: Vec<i64> = days.to_vec();
+    // Days after `today` (clock or timezone changes) can't extend the current streak.
+    let mut d: Vec<i64> = days.iter().copied().filter(|&x| x <= today).collect();
     d.sort_unstable();
     d.dedup();
     let mut best = 0;
@@ -1214,6 +1215,83 @@ mod tests {
         // A timezone offset can move a session onto a different local day.
         let shifted = get_daily_progress(c, now, 86_000).unwrap();
         assert_ne!(shifted.today_minutes, p.today_minutes);
+    }
+
+    #[test]
+    fn streaks_ignore_future_days_and_gaps() {
+        // A future day (clock/timezone change) can't extend the current streak.
+        assert_eq!(compute_streaks(&[9, 10, 11], 10), (2, 2));
+        assert_eq!(compute_streaks(&[11], 10), (0, 0));
+        // Gap in the middle: current is only the latest run.
+        assert_eq!(compute_streaks(&[1, 2, 3, 6, 7], 7), (2, 3));
+        // Two days ago is already broken.
+        assert_eq!(compute_streaks(&[8], 10), (0, 1));
+    }
+
+    #[test]
+    fn daily_progress_day_boundary_and_timezone() {
+        let (_d, db) = open();
+        let c = db.conn();
+        let day = 19_700_i64 * SECS_PER_DAY; // a UTC midnight
+        let ins = |id: &str, start: i64, secs: i64| {
+            c.execute(
+                "INSERT INTO sessions (id, started_at, ended_at, session_type) VALUES (?1, ?2, ?3, 'practice')",
+                params![id, start, start + secs],
+            )
+            .unwrap();
+        };
+        // 23:30 UTC the day before, 10 minutes.
+        ins("late", day - 1800, 600);
+        // UTC: "now" is 00:10, so the 23:30 session is yesterday.
+        let now = day + 600;
+        let utc = get_daily_progress(c, now, 0).unwrap();
+        assert_eq!(utc.today_minutes, 0.0);
+        assert_eq!((utc.current_streak, utc.best_streak), (1, 1));
+        // UTC+1: the same session is already "today" (00:30 local).
+        let east = get_daily_progress(c, now, 3600).unwrap();
+        assert!((east.today_minutes - 10.0).abs() < 1e-9);
+        // UTC-1: now is 23:10 local the previous day; the session is at 22:30 local, same day.
+        let west = get_daily_progress(c, now, -3600).unwrap();
+        assert!((west.today_minutes - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn daily_progress_before_epoch_offsets_and_bad_goal() {
+        let (_d, db) = open();
+        let c = db.conn();
+        // Zero, negative and garbage goals fall back to the default.
+        for bad in ["0", "-3", "abc", ""] {
+            set_setting(c, DAILY_GOAL_MINUTES, bad).unwrap();
+            assert_eq!(
+                get_daily_progress(c, 1_700_000_000, 0)
+                    .unwrap()
+                    .goal_minutes,
+                DEFAULT_DAILY_GOAL_MINUTES
+            );
+        }
+        // Negative local-day numbers (before the epoch) still bucket correctly.
+        c.execute(
+            "INSERT INTO sessions (id, started_at, ended_at, session_type) VALUES ('old', -100, -40, 'practice')",
+            [],
+        )
+        .unwrap();
+        let p = get_daily_progress(c, -50, 0).unwrap();
+        assert!((p.today_minutes - 1.0).abs() < 1e-9);
+        assert_eq!(p.current_streak, 1);
+    }
+
+    #[test]
+    fn daily_progress_unended_session_adds_no_minutes() {
+        let (_d, db) = open();
+        let c = db.conn();
+        let now = 1_700_000_000_i64;
+        c.execute(
+            "INSERT INTO sessions (id, started_at, session_type) VALUES ('open', ?1, 'practice')",
+            [now - 10],
+        )
+        .unwrap();
+        let p = get_daily_progress(c, now, 0).unwrap();
+        assert_eq!(p.today_minutes, 0.0);
     }
 
     #[test]

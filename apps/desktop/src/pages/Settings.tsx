@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useTheme } from "../ThemeContext";
 import { PROGRESS_EVENT } from "../components/DailyGoal";
+import { parseGoal } from "../goal";
 import type { CaptureStatus, CsvKind } from "../types";
 
 const GOAL_KEY = "daily_goal_minutes";
@@ -40,7 +41,7 @@ export function Settings() {
   }, []);
 
   async function saveGoal(raw: string) {
-    const m = Math.min(600, Math.max(1, Math.round(Number(raw)) || 10));
+    const m = parseGoal(raw);
     setGoal(String(m));
     await api.setSetting(GOAL_KEY, String(m));
     window.dispatchEvent(new Event(PROGRESS_EVENT));
