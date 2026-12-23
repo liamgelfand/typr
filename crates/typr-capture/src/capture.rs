@@ -1067,7 +1067,7 @@ mod tests {
         let mut flusher = Flusher::new("s".into());
 
         // A batch fails to write and is held for retry.
-        sink.push(key("a", 0.0));
+        put(&sink, key("a", 0.0));
         poll(&sink, WindowDecision::Capture("h".into()));
         store.fail.store(true, Ordering::SeqCst);
         flush_tick(&sink, &mut flusher, &mut store, false);
@@ -1177,6 +1177,11 @@ mod tests {
             self.ended.store(true, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// Buffer an event with a fixed timestamp (`Sink::push` stamps its own).
+    fn put(sink: &Sink, event: KeyEvent) {
+        sink.buffer.lock().events.push(event);
     }
 
     fn key(code: &str, ts: f64) -> KeyEvent {
@@ -1305,7 +1310,7 @@ mod tests {
             thread::spawn(move || run_flusher(&sink, &signal, Flusher::new("s".into()), store))
         };
         thread::sleep(Duration::from_millis(50));
-        sink.push(key("a", 0.0));
+        put(&sink, key("a", 0.0));
 
         let t = Instant::now();
         signal.stop();
@@ -1328,7 +1333,7 @@ mod tests {
             let (sink, signal, store) = (sink.clone(), signal.clone(), store.clone());
             thread::spawn(move || run_flusher(&sink, &signal, Flusher::new("s".into()), store))
         };
-        sink.push(key("a", 0.0));
+        put(&sink, key("a", 0.0));
         signal.wake();
         let t = Instant::now();
         while store.written.lock().is_empty() && t.elapsed() < FLUSH_INTERVAL {
