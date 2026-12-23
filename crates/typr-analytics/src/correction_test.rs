@@ -50,7 +50,10 @@ mod tests {
     }
 
     fn presses(t0: f64, ks: &[&str]) -> Vec<KeyEvent> {
-        keys(t0, ks).into_iter().map(|(k, ts)| press(&k, ts, Some("w1"))).collect()
+        keys(t0, ks)
+            .into_iter()
+            .map(|(k, ts)| press(&k, ts, Some("w1")))
+            .collect()
     }
 
     #[test]
@@ -65,7 +68,10 @@ mod tests {
 
     #[test]
     fn multi_char_delete_blames_earliest_deleted_char() {
-        let out = run(&keys(0.0, &["t", "h", "i", "e", "Backspace", "Backspace", "e"]));
+        let out = run(&keys(
+            0.0,
+            &["t", "h", "i", "e", "Backspace", "Backspace", "e"],
+        ));
         assert_eq!(out.corrections, vec![fix("hi", "he", 0.6)]);
     }
 
@@ -75,22 +81,31 @@ mod tests {
             .into_iter()
             .map(|(key, ts)| KeyBufferEntry { key, ts })
             .collect();
-        assert_eq!(infer_corrections_from_buffer(&buffer), vec![fix("hw", "he", 0.75)]);
+        assert_eq!(
+            infer_corrections_from_buffer(&buffer),
+            vec![fix("hw", "he", 0.75)]
+        );
     }
 
     #[test]
     fn bare_backspace_is_not_an_error() {
         // Nothing follows.
-        assert!(run(&keys(0.0, &["t", "h", "e", "Backspace"])).corrections.is_empty());
+        assert!(run(&keys(0.0, &["t", "h", "e", "Backspace"]))
+            .corrections
+            .is_empty());
         // Followed by other edits rather than a replacement.
         for next in ["Return", "LeftArrow", " ", "Comma", "CtrlBackspace"] {
             let out = run(&keys(0.0, &["t", "h", "r", "Backspace", next, "e"]));
             assert!(out.corrections.is_empty(), "{next}");
         }
         // Same char retyped: nothing was wrong with it.
-        assert!(run(&keys(0.0, &["t", "h", "e", "Backspace", "e"])).corrections.is_empty());
+        assert!(run(&keys(0.0, &["t", "h", "e", "Backspace", "e"]))
+            .corrections
+            .is_empty());
         // Deleted back to the start of the word: no bigram to blame.
-        assert!(run(&keys(0.0, &["x", "Backspace", "a"])).corrections.is_empty());
+        assert!(run(&keys(0.0, &["x", "Backspace", "a"]))
+            .corrections
+            .is_empty());
     }
 
     #[test]
@@ -105,7 +120,13 @@ mod tests {
         let out = run(&ks);
         assert!(out.corrections.is_empty());
         // The pair still counts as typed, just not timed.
-        assert_eq!(out.attempts.last(), Some(&BigramAttempt { bigram: "he".into(), delay_ms: None }));
+        assert_eq!(
+            out.attempts.last(),
+            Some(&BigramAttempt {
+                bigram: "he".into(),
+                delay_ms: None
+            })
+        );
     }
 
     #[test]
@@ -117,7 +138,18 @@ mod tests {
 
     #[test]
     fn punctuation_and_unknown_keys_break_pairs() {
-        for sep in ["Comma", "Dot", "Return", "Tab", "UpArrow", "Delete", "Escape", "F5", "Chord", "MouseClick"] {
+        for sep in [
+            "Comma",
+            "Dot",
+            "Return",
+            "Tab",
+            "UpArrow",
+            "Delete",
+            "Escape",
+            "F5",
+            "Chord",
+            "MouseClick",
+        ] {
             let out = run(&keys(0.0, &["a", sep, "b"]));
             assert!(bigrams(&out).is_empty(), "{sep}");
         }
@@ -138,7 +170,18 @@ mod tests {
     fn backspacing_over_space_reopens_the_word() {
         let out = run(&keys(
             0.0,
-            &["t", "e", "h", " ", "Backspace", "Backspace", "Backspace", "h", "e", " "],
+            &[
+                "t",
+                "e",
+                "h",
+                " ",
+                "Backspace",
+                "Backspace",
+                "Backspace",
+                "h",
+                "e",
+                " ",
+            ],
         ));
         assert_eq!(out.corrections, vec![fix("te", "th", 0.6)]);
         assert_eq!(bigrams(&out), ["he"]);
@@ -160,7 +203,11 @@ mod tests {
             ("d".to_string(), 3.15),
         ];
         let out = run(&ks);
-        let delays: Vec<_> = out.attempts.iter().map(|a| a.delay_ms.map(f64::round)).collect();
+        let delays: Vec<_> = out
+            .attempts
+            .iter()
+            .map(|a| a.delay_ms.map(f64::round))
+            .collect();
         assert_eq!(bigrams(&out), ["ab", "bc", "cd"]);
         assert_eq!(delays, [None, None, Some(150.0)]);
     }
@@ -254,7 +301,14 @@ mod tests {
         assert_eq!(counts(db, "hr"), None);
         let subs = queries::get_substitution_pairs(db.conn(), 10).unwrap();
         assert_eq!(subs.len(), 1);
-        assert_eq!((subs[0].typed.as_str(), subs[0].intended.as_str(), subs[0].count), ("hr", "he", 1));
+        assert_eq!(
+            (
+                subs[0].typed.as_str(),
+                subs[0].intended.as_str(),
+                subs[0].count
+            ),
+            ("hr", "he", 1)
+        );
         let slow = queries::get_slow_bigrams(db.conn(), 10).unwrap();
         let th = slow.iter().find(|s| s.bigram == "th").unwrap();
         assert!((th.delay_p50_ms.unwrap() - 100.0).abs() < 1e-6);

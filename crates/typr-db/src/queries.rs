@@ -85,7 +85,11 @@ pub fn insert_events_batch(conn: &Connection, events: &[KeyEvent]) -> Result<(),
         return Ok(());
     }
     // Join the caller's transaction if there is one (SQLite can't nest BEGIN).
-    let tx = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
+    let tx = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
     {
         let mut stmt = conn.prepare(
             "INSERT INTO events (session_id, key_code, event_type, ts_monotonic, app_bundle, window_title_hash)
@@ -194,7 +198,11 @@ fn record_bigram_delay(conn: &Connection, bigram: &str, delay_ms: f64) -> Result
     samples.sort_by(f64::total_cmp);
     conn.execute(
         "UPDATE bigram_stats SET delay_p50_ms = ?2, delay_p95_ms = ?3 WHERE bigram = ?1",
-        params![bigram, percentile(&samples, 0.5), percentile(&samples, 0.95)],
+        params![
+            bigram,
+            percentile(&samples, 0.5),
+            percentile(&samples, 0.95)
+        ],
     )?;
     Ok(())
 }
@@ -209,7 +217,12 @@ pub fn get_top_weak_bigrams(conn: &Connection, limit: i64) -> Result<Vec<BigramS
          LIMIT ?1",
     )?;
     let rows = stmt.query_map(
-        params![limit, WEAK_MIN_ATTEMPTS, SMOOTHING_ERRORS, SMOOTHING_ATTEMPTS],
+        params![
+            limit,
+            WEAK_MIN_ATTEMPTS,
+            SMOOTHING_ERRORS,
+            SMOOTHING_ATTEMPTS
+        ],
         |row| {
             Ok(BigramStat {
                 bigram: row.get(0)?,
@@ -428,7 +441,11 @@ fn query_json_rows(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value
                 ValueRef::Integer(n) => n.into(),
                 ValueRef::Real(f) => f.into(),
                 ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
-                ValueRef::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>().into(),
+                ValueRef::Blob(b) => b
+                    .iter()
+                    .map(|x| format!("{x:02x}"))
+                    .collect::<String>()
+                    .into(),
             };
             obj.insert(name.clone(), v);
         }
@@ -513,8 +530,11 @@ pub fn delete_all_user_data(conn: &Connection) -> Result<(), DbError> {
 /// Total captured keystrokes, from per-session aggregates (raw events are not
 /// kept by default).
 pub fn event_count(conn: &Connection) -> Result<i64, DbError> {
-    let count: i64 =
-        conn.query_row("SELECT COALESCE(SUM(key_count), 0) FROM sessions", [], |r| r.get(0))?;
+    let count: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(key_count), 0) FROM sessions",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(count)
 }
 
@@ -692,8 +712,16 @@ mod tests {
     fn fresh_db_defaults() {
         let (_d, db) = open();
         let c = db.conn();
-        assert_eq!(get_setting(c, STORE_RAW_EVENTS).unwrap().as_deref(), Some("false"));
-        assert_eq!(get_setting(c, RAW_EVENTS_RETENTION_DAYS).unwrap().as_deref(), Some("7"));
+        assert_eq!(
+            get_setting(c, STORE_RAW_EVENTS).unwrap().as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            get_setting(c, RAW_EVENTS_RETENTION_DAYS)
+                .unwrap()
+                .as_deref(),
+            Some("7")
+        );
         let salt = get_setting(c, TITLE_HASH_SALT).unwrap().unwrap();
         assert_eq!(salt.len(), 32);
         assert_eq!(get_or_create_title_hash_salt(c).unwrap(), salt);
@@ -706,7 +734,8 @@ mod tests {
         {
             // Simulate a pre-002 database.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
+            conn.execute_batch(include_str!("../migrations/001_initial.sql"))
+                .unwrap();
             conn.execute_batch(
                 "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT 0);
                  INSERT INTO _migrations (version) VALUES (1);",
@@ -716,16 +745,29 @@ mod tests {
             insert_events_batch(&conn, &[event("s1"), event("s1"), event("s1")]).unwrap();
         }
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         assert_eq!(event_count(db.conn()).unwrap(), 3);
-        assert_eq!(get_recent_sessions(db.conn(), 10).unwrap()[0].event_count, 3);
+        assert_eq!(
+            get_recent_sessions(db.conn(), 10).unwrap()[0].event_count,
+            3
+        );
 
         // Re-opening must not run 002 again (opted-in raw events survive).
         set_setting(db.conn(), STORE_RAW_EVENTS, "true").unwrap();
         insert_events_batch(db.conn(), &[event("s1")]).unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -857,7 +899,11 @@ mod tests {
         assert_eq!(s.delay_p50_ms, Some(80.0));
         assert_eq!(s.delay_p95_ms, Some(80.0));
         let kept: i64 = c
-            .query_row("SELECT COUNT(*) FROM bigram_delay_samples WHERE bigram = 'th'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM bigram_delay_samples WHERE bigram = 'th'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(kept, DELAY_SAMPLES_PER_BIGRAM);
     }
@@ -879,21 +925,33 @@ mod tests {
         let (_d, db) = open();
         let c = db.conn();
         // (bigram, errors, attempts): raw rates 1.0, 0.75, 0.3, 0.1, 0.0
-        for (b, e, a) in [("xq", 1, 1), ("zz", 3, 4), ("th", 30, 100), ("er", 1, 10), ("in", 0, 50)] {
+        for (b, e, a) in [
+            ("xq", 1, 1),
+            ("zz", 3, 4),
+            ("th", 30, 100),
+            ("er", 1, 10),
+            ("in", 0, 50),
+        ] {
             upsert_bigram_stat(c, b, 0, a, None).unwrap();
             upsert_bigram_stat(c, b, e, 0, None).unwrap();
         }
         // xq/zz are under the minimum attempts; th (31/110) beats er (2/20).
-        let order: Vec<String> =
-            get_top_weak_bigrams(c, 10).unwrap().into_iter().map(|s| s.bigram).collect();
+        let order: Vec<String> = get_top_weak_bigrams(c, 10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.bigram)
+            .collect();
         assert_eq!(order, ["th", "er", "in"]);
         assert!(smoothed_error_rate(30, 100) > smoothed_error_rate(1, 10));
 
         // A small sample with a high raw rate is ranked below a well-attested one.
         upsert_bigram_stat(c, "qu", 0, 5, None).unwrap();
         upsert_bigram_stat(c, "qu", 2, 0, None).unwrap(); // 3/15 = 0.2 < 31/110
-        let order: Vec<String> =
-            get_top_weak_bigrams(c, 2).unwrap().into_iter().map(|s| s.bigram).collect();
+        let order: Vec<String> = get_top_weak_bigrams(c, 2)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.bigram)
+            .collect();
         assert_eq!(order, ["th", "qu"]);
     }
 
@@ -914,8 +972,15 @@ mod tests {
             insert_correction(c, &corr).unwrap();
         }
         let pairs = get_substitution_pairs(c, 10).unwrap();
-        let sp = |t: &str, i: &str, n| SubstitutionPair { typed: t.into(), intended: i.into(), count: n };
-        assert_eq!(pairs, vec![sp("hr", "he", 3), sp("hw", "he", 1), sp("tg", "th", 1)]);
+        let sp = |t: &str, i: &str, n| SubstitutionPair {
+            typed: t.into(),
+            intended: i.into(),
+            count: n,
+        };
+        assert_eq!(
+            pairs,
+            vec![sp("hr", "he", 3), sp("hw", "he", 1), sp("tg", "th", 1)]
+        );
         assert_eq!(get_substitution_pairs(c, 1).unwrap().len(), 1);
     }
 
@@ -925,8 +990,10 @@ mod tests {
         let path = dir.path().join("t.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(include_str!("../migrations/001_initial.sql")).unwrap();
-            conn.execute_batch(include_str!("../migrations/002_privacy_hardening.sql")).unwrap();
+            conn.execute_batch(include_str!("../migrations/001_initial.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../migrations/002_privacy_hardening.sql"))
+                .unwrap();
             conn.execute_batch(
                 "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT 0);
                  INSERT INTO _migrations (version) VALUES (1), (2);
@@ -938,10 +1005,17 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let c = db.conn();
         let th = stat(c, "th");
-        assert_eq!((th.error_count, th.attempt_count, th.delay_p50_ms), (4, 4, None));
+        assert_eq!(
+            (th.error_count, th.attempt_count, th.delay_p50_ms),
+            (4, 4, None)
+        );
         assert_eq!(stat(c, "he").error_count, 1);
         let spaced: i64 = c
-            .query_row("SELECT COUNT(*) FROM bigram_stats WHERE bigram = 'e '", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM bigram_stats WHERE bigram = 'e '",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(spaced, 0);
         upsert_bigram_stat(c, "th", 0, 1, Some(42.0)).unwrap();
@@ -970,8 +1044,12 @@ mod tests {
             .query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, 4);
-        assert!(get_run_history(db.conn(), 30, 1_000_000).unwrap().is_empty());
-        assert!(get_daily_summary(db.conn(), 30, 1_000_000).unwrap().is_empty());
+        assert!(get_run_history(db.conn(), 30, 1_000_000)
+            .unwrap()
+            .is_empty());
+        assert!(get_daily_summary(db.conn(), 30, 1_000_000)
+            .unwrap()
+            .is_empty());
         assert!(get_key_stats(db.conn()).unwrap().is_empty());
     }
 
@@ -989,7 +1067,10 @@ mod tests {
         insert_run(c, &run("d", now - 5 * 86_400, 20.0, 80.0)).unwrap();
 
         let hist = get_run_history(c, 30, now).unwrap();
-        assert_eq!(hist.iter().map(|r| r.wpm).collect::<Vec<_>>(), vec![20.0, 40.0, 60.0]);
+        assert_eq!(
+            hist.iter().map(|r| r.wpm).collect::<Vec<_>>(),
+            vec![20.0, 40.0, 60.0]
+        );
         assert_eq!(get_run_history(c, 90, now).unwrap().len(), 4);
 
         let daily = get_daily_summary(c, 30, now).unwrap();

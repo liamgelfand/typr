@@ -50,9 +50,11 @@ GitHub Releases on launch, and if a newer **signed** build exists it offers
 
 ### Cutting an update that users actually receive
 
-1. Bump `version` in `apps/desktop/src-tauri/tauri.conf.json` **and**
-   `apps/desktop/package.json` (the updater only triggers when the released
-   version is newer than the installed one).
+1. Bump `version` in `apps/desktop/src-tauri/tauri.conf.json`,
+   `apps/desktop/package.json` **and** `[workspace.package]` in `Cargo.toml`
+   (the updater only triggers when the released version is newer than the
+   installed one). `node scripts/check-versions.mjs` verifies they agree; CI
+   runs it, and the release workflow also fails if the tag isn't `v<version>`.
 2. Commit, then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The release workflow builds + signs installers and `latest.json`, then
    creates a **draft** release.

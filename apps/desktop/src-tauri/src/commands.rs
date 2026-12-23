@@ -49,10 +49,12 @@ pub struct TypingStats {
 
 #[tauri::command]
 pub fn get_onboarding_complete(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(queries::get_setting(state.db.lock().conn(), "onboarding_complete")
-        .map_err(|e| e.to_string())?
-        .map(|v| v == "true")
-        .unwrap_or(false))
+    Ok(
+        queries::get_setting(state.db.lock().conn(), "onboarding_complete")
+            .map_err(|e| e.to_string())?
+            .map(|v| v == "true")
+            .unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -124,7 +126,10 @@ pub fn stop_capture(app: AppHandle, state: State<'_, AppState>) -> Result<Captur
 }
 
 #[tauri::command]
-pub fn toggle_pause_capture(app: AppHandle, state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+pub fn toggle_pause_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CaptureStatus, String> {
     crate::toggle_pause(&app);
     let guard = state.capture.lock();
     Ok(capture_status_from_guard(&guard))
@@ -136,7 +141,9 @@ pub fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureStatus, S
     Ok(capture_status_from_guard(&guard))
 }
 
-fn capture_status_from_guard(guard: &parking_lot::MutexGuard<Option<typr_capture::CaptureHandle>>) -> CaptureStatus {
+fn capture_status_from_guard(
+    guard: &parking_lot::MutexGuard<Option<typr_capture::CaptureHandle>>,
+) -> CaptureStatus {
     if let Some(handle) = guard.as_ref() {
         let s = handle.state();
         CaptureStatus {
@@ -157,7 +164,8 @@ fn capture_status_from_guard(guard: &parking_lot::MutexGuard<Option<typr_capture
 
 #[tauri::command]
 pub fn get_error_profile(state: State<'_, AppState>) -> Result<ErrorProfile, String> {
-    let weak = queries::get_top_weak_bigrams(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
+    let weak =
+        queries::get_top_weak_bigrams(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
     let slow = queries::get_slow_bigrams(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
     let substitutions =
         queries::get_substitution_pairs(state.db.lock().conn(), 20).map_err(|e| e.to_string())?;
@@ -209,7 +217,8 @@ pub fn add_blocklist_pattern(state: State<'_, AppState>, pattern: String) -> Res
 
 #[tauri::command]
 pub fn remove_blocklist_pattern(state: State<'_, AppState>, pattern: String) -> Result<(), String> {
-    queries::remove_blocklist_pattern(state.db.lock().conn(), &pattern).map_err(|e| e.to_string())?;
+    queries::remove_blocklist_pattern(state.db.lock().conn(), &pattern)
+        .map_err(|e| e.to_string())?;
     if let Some(handle) = state.capture.lock().as_ref() {
         let list = queries::get_blocklist(state.db.lock().conn()).map_err(|e| e.to_string())?;
         handle.update_blocklist(list);
@@ -294,7 +303,11 @@ fn compute_stats(
 /// true elapsed time rather than re-deriving them from a final string.
 #[tauri::command]
 pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<TypingStats, String> {
-    let session_kind = if run.kind == "drill" { "drill" } else { "practice" };
+    let session_kind = if run.kind == "drill" {
+        "drill"
+    } else {
+        "practice"
+    };
     let session_id = Uuid::new_v4().to_string();
     let errors = distinct_error_count(&run.misses);
     let (wpm, accuracy) = compute_stats(
@@ -315,7 +328,8 @@ pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<Typin
         for w in chars.windows(2) {
             if is_bigram_char(w[0]) && is_bigram_char(w[1]) {
                 let bigram = format!("{}{}", w[0], w[1]);
-                queries::upsert_bigram_stat(conn, &bigram, 0, 1, None).map_err(|e| e.to_string())?;
+                queries::upsert_bigram_stat(conn, &bigram, 0, 1, None)
+                    .map_err(|e| e.to_string())?;
             }
         }
 
@@ -408,7 +422,13 @@ mod tests {
 
     #[test]
     fn errors_dedupe_by_position() {
-        let m = [miss(Some(1)), miss(Some(1)), miss(Some(2)), miss(None), miss(None)];
+        let m = [
+            miss(Some(1)),
+            miss(Some(1)),
+            miss(Some(2)),
+            miss(None),
+            miss(None),
+        ];
         assert_eq!(distinct_error_count(&m), 4);
     }
 
