@@ -1223,9 +1223,11 @@ mod tests {
         create_session(c, "s", "practice").unwrap();
         end_session_after(c, "s", 90).unwrap();
         let (s, e): (i64, i64) = c
-            .query_row("SELECT started_at, ended_at FROM sessions WHERE id='s'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT started_at, ended_at FROM sessions WHERE id='s'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(e - s, 90);
     }
@@ -1235,9 +1237,14 @@ mod tests {
         assert_eq!(csv_escape("th"), "th");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(csv_escape("l1
-l2"), "\"l1
-l2\"");
+        assert_eq!(
+            csv_escape(
+                "l1
+l2"
+            ),
+            "\"l1
+l2\""
+        );
         assert_eq!(csv_escape("=cmd"), "'=cmd");
         assert_eq!(csv_escape("-1,2"), "\"'-1,2\"");
         assert_eq!(csv_escape(""), "");
@@ -1258,8 +1265,12 @@ l2\"");
         assert!(csv.contains("\nth,1,2,,,"));
         assert!(csv.contains("\"a,\",0,1"));
         assert!(csv.ends_with('\n'));
-        assert!(export_csv(c, "corrections").unwrap().starts_with("id,session_id"));
-        assert!(export_csv(c, "sessions").unwrap().starts_with("id,started_at"));
+        assert!(export_csv(c, "corrections")
+            .unwrap()
+            .starts_with("id,session_id"));
+        assert!(export_csv(c, "sessions")
+            .unwrap()
+            .starts_with("id,started_at"));
         assert!(export_csv(c, "events").is_err());
     }
 
