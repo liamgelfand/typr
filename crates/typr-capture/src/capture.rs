@@ -268,19 +268,29 @@ impl Sink {
         self.started.elapsed().as_secs_f64()
     }
 
-    fn marker(&self, name: &str) -> KeyEvent {
+    fn marker(&self, name: &str, ts_monotonic: f64) -> KeyEvent {
         KeyEvent {
             session_id: self.session_id.clone(),
             key_code: name.into(),
             event_type: MARKER_EVENT.into(),
-            ts_monotonic: self.now(),
+            ts_monotonic,
             app_bundle: None,
             window_title_hash: None,
         }
     }
 
-    fn push(&self, event: KeyEvent) {
-        self.buffer.lock().events.push(event);
+    /// Append an event unless paused. The timestamp is taken, and `paused`
+    /// checked, under the buffer lock:
+    /// - `confirm` can't judge past a key's timestamp before the key is in
+    ///   the buffer (it would then be flushed without ever being judged);
+    /// - `forget` (after `paused` is set) can't miss a key still in flight.
+    fn push(&self, build: impl FnOnce(f64) -> KeyEvent) {
+        let mut b = self.buffer.lock();
+        if self.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let event = build(self.now());
+        b.events.push(event);
     }
 
     /// Hand the flusher every event the poller has confirmed, plus the
@@ -352,9 +362,7 @@ impl Sink {
                 self.invalidate_window();
                 // It may also move the caret; inference must not pair keys
                 // typed on either side of it.
-                if !self.paused.load(Ordering::Relaxed) {
-                    self.push(self.marker("MouseClick"));
-                }
+                self.push(|ts| self.marker("MouseClick", ts));
                 return;
             }
             // Alt/Cmd/Win release ends an app switch (Alt+Tab, Cmd+Tab, ...).
@@ -367,22 +375,23 @@ impl Sink {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
-        let now = self.now();
         let title_hash = {
             let window = self.window.lock();
             match &window.decision {
                 // A stale decision (poller stalled) counts as unknown.
-                WindowDecision::Capture(hash) if now - window.checked_at <= MAX_DECISION_AGE => {
+                WindowDecision::Capture(hash)
+                    if self.now() - window.checked_at <= MAX_DECISION_AGE =>
+                {
                     hash.clone()
                 }
                 _ => return,
             }
         };
-        self.push(KeyEvent {
+        self.push(|ts_monotonic| KeyEvent {
             session_id: self.session_id.clone(),
             key_code: key_to_string(key, mods),
             event_type: "press".into(),
-            ts_monotonic: now,
+            ts_monotonic,
             app_bundle: None,
             window_title_hash: Some(title_hash),
         });
@@ -1112,6 +1121,23 @@ mod tests {
             sink.now()
         ));
         assert_eq!(window(&sink), WindowDecision::Capture("new".into()));
+    }
+
+    #[test]
+    fn push_is_stamped_after_the_last_poll_and_refused_once_paused() {
+        let sink = capturing_sink();
+        poll(&sink, WindowDecision::Capture("hash".into()));
+        let confirmed = sink.buffer.lock().confirmed_until;
+        sink.push(|ts| sink.marker("MouseClick", ts));
+        let ts = sink.buffer.lock().events[0].ts_monotonic;
+        assert!(ts >= confirmed, "a late push must stay unjudged");
+
+        // A key that passed the early `paused` check but pushes after the
+        // pause (and its `forget`) must not land in the buffer.
+        sink.paused.store(true, Ordering::SeqCst);
+        sink.forget();
+        sink.push(|ts| sink.marker("MouseClick", ts));
+        assert_eq!(sink.buffered(), 0);
     }
 
     #[test]
