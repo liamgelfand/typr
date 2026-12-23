@@ -741,9 +741,18 @@ pub fn insert_run(conn: &Connection, r: &RunRecord) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Longest look-back window accepted by the stats queries (10 years).
+pub const MAX_RANGE_DAYS: i64 = 3_650;
+
+/// Start of a `days`-day window ending at `now`, with `days` clamped so a huge
+/// value can't overflow.
+fn window_start(days: i64, now: i64) -> i64 {
+    now.saturating_sub(days.clamp(0, MAX_RANGE_DAYS) * 86_400)
+}
+
 /// Runs from the last `days` days (relative to `now`), oldest first.
 pub fn get_run_history(conn: &Connection, days: i64, now: i64) -> Result<Vec<RunRecord>, DbError> {
-    let since = now - days.max(0) * 86_400;
+    let since = window_start(days, now);
     let mut stmt = conn.prepare(
         "SELECT session_id, kind, started_at, wpm, accuracy, errors, keystrokes, duration_ms, mode
          FROM runs WHERE started_at >= ?1 ORDER BY started_at, id",
@@ -770,7 +779,7 @@ pub fn get_daily_summary(
     days: i64,
     now: i64,
 ) -> Result<Vec<DailySummary>, DbError> {
-    let since = now - days.max(0) * 86_400;
+    let since = window_start(days, now);
     let mut stmt = conn.prepare(
         "SELECT date(started_at, 'unixepoch', 'localtime') AS d,
                 AVG(wpm), AVG(accuracy), COUNT(*), SUM(duration_ms) / 60000.0
@@ -790,10 +799,11 @@ pub fn get_daily_summary(
 
 /// Per-character stats derived from bigram stats: a bigram's attempts, errors
 /// and delay are attributed to its second character (the key being pressed).
-/// Delay is the attempt-weighted mean of the bigram p50s.
+/// Delay is the attempt-weighted mean of the bigram p50s. Keys are folded to
+/// lower case so shifted and unshifted presses of a letter count together.
 pub fn get_key_stats(conn: &Connection) -> Result<Vec<KeyStat>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT substr(bigram, 2, 1) AS k,
+        "SELECT lower(substr(bigram, 2, 1)) AS k,
                 SUM(attempt_count), SUM(error_count),
                 SUM(delay_p50_ms * attempt_count)
                     / NULLIF(SUM(CASE WHEN delay_p50_ms IS NOT NULL THEN attempt_count END), 0)
@@ -1223,9 +1233,11 @@ mod tests {
         create_session(c, "s", "practice").unwrap();
         end_session_after(c, "s", 90).unwrap();
         let (s, e): (i64, i64) = c
-            .query_row("SELECT started_at, ended_at FROM sessions WHERE id='s'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT started_at, ended_at FROM sessions WHERE id='s'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(e - s, 90);
     }
@@ -1235,9 +1247,14 @@ mod tests {
         assert_eq!(csv_escape("th"), "th");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(csv_escape("l1
-l2"), "\"l1
-l2\"");
+        assert_eq!(
+            csv_escape(
+                "l1
+l2"
+            ),
+            "\"l1
+l2\""
+        );
         assert_eq!(csv_escape("=cmd"), "'=cmd");
         assert_eq!(csv_escape("-1,2"), "\"'-1,2\"");
         assert_eq!(csv_escape(""), "");
@@ -1258,8 +1275,12 @@ l2\"");
         assert!(csv.contains("\nth,1,2,,,"));
         assert!(csv.contains("\"a,\",0,1"));
         assert!(csv.ends_with('\n'));
-        assert!(export_csv(c, "corrections").unwrap().starts_with("id,session_id"));
-        assert!(export_csv(c, "sessions").unwrap().starts_with("id,started_at"));
+        assert!(export_csv(c, "corrections")
+            .unwrap()
+            .starts_with("id,session_id"));
+        assert!(export_csv(c, "sessions")
+            .unwrap()
+            .starts_with("id,started_at"));
         assert!(export_csv(c, "events").is_err());
     }
 
@@ -1347,5 +1368,31 @@ l2\"");
         assert_eq!(h.avg_delay_ms, Some(150.0));
         let e = stats.iter().find(|k| k.key == "e").unwrap();
         assert_eq!((e.attempts, e.errors, e.avg_delay_ms), (2, 2, None));
+    }
+
+    #[test]
+    fn huge_range_does_not_overflow() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "a", "practice").unwrap();
+        insert_run(c, &run("a", 1_000, 30.0, 95.0)).unwrap();
+        assert_eq!(get_run_history(c, i64::MAX, 2_000).unwrap().len(), 1);
+        assert_eq!(get_daily_summary(c, i64::MAX, 2_000).unwrap().len(), 1);
+        assert_eq!(window_start(-5, 2_000), 2_000);
+        assert_eq!(window_start(i64::MAX, 0), -MAX_RANGE_DAYS * 86_400);
+    }
+
+    #[test]
+    fn key_stats_merge_shifted_and_unshifted() {
+        let (_d, db) = open();
+        let c = db.conn();
+        upsert_bigram_stat(c, "th", 1, 4, None).unwrap();
+        upsert_bigram_stat(c, "tH", 1, 2, None).unwrap();
+        let stats = get_key_stats(c).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(
+            (stats[0].key.as_str(), stats[0].attempts, stats[0].errors),
+            ("h", 6, 2)
+        );
     }
 }

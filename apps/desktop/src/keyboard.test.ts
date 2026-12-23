@@ -92,3 +92,18 @@ describe("key stat helpers", () => {
     expect(li.avgDelayMs).toBeCloseTo(175);
   });
 });
+
+describe("shifted punctuation", () => {
+  it("maps shifted symbols to the finger of their base key", () => {
+    for (const id of LAYOUT_IDS) {
+      expect(fingerFor(id, ":")).toBe(fingerFor(id, ";"));
+      expect(fingerFor(id, "<")).toBe(fingerFor(id, ","));
+      expect(fingerFor(id, ">")).toBe(fingerFor(id, "."));
+      expect(fingerFor(id, "?")).toBe(fingerFor(id, "/"));
+      expect(fingerFor(id, '"')).toBe(fingerFor(id, "'"));
+    }
+    expect(fingerFor("qwerty", ":")).toBe("R-pinky");
+    expect(fingerFor("dvorak", '"')).toBe("L-pinky");
+    expect(fingerFor("qwerty", "!")).toBeNull();
+  });
+});
