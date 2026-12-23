@@ -69,9 +69,12 @@ export function isLayoutId(v: unknown): v is LayoutId {
   return typeof v === "string" && v in LAYOUTS;
 }
 
+/** Shifted punctuation that lives on a letter-block key, mapped to its base key. */
+const SHIFTED: Record<string, string> = { ":": ";", "<": ",", ">": ".", "?": "/", '"': "'" };
+
 /** Which finger types `ch` on `layout`, or null for keys outside the letter block. */
 export function fingerFor(layout: LayoutId, ch: string): Finger | null {
-  const c = ch.toLowerCase();
+  const c = SHIFTED[ch] ?? ch.toLowerCase();
   for (const row of LAYOUTS[layout].rows) {
     const i = row.indexOf(c);
     if (i >= 0) return COLUMN_FINGERS[i];
