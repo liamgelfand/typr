@@ -302,7 +302,16 @@ fn compute_stats(
 /// every keystroke, so we receive the exact set of wrong keystrokes and the
 /// true elapsed time rather than re-deriving them from a final string.
 #[tauri::command]
-pub fn record_typing(state: State<'_, AppState>, run: TypingRun) -> Result<TypingStats, String> {
+pub fn record_typing(
+    state: State<'_, AppState>,
+    mut run: TypingRun,
+) -> Result<TypingStats, String> {
+    if run.target.is_empty() || run.keystrokes <= 0 {
+        return Err("nothing to record: empty run".into());
+    }
+    if !run.duration_ms.is_finite() || run.duration_ms < 0.0 {
+        run.duration_ms = 0.0;
+    }
     let session_kind = if run.kind == "drill" {
         "drill"
     } else {

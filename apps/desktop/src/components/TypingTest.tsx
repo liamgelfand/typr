@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTimeUp, remainingSec, runDurationMs } from "../timed";
 
 export interface TypingMiss {
   prev: string | null;
@@ -86,7 +87,7 @@ export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText 
         if (
           timeLimitSec &&
           startRef.current !== null &&
-          performance.now() - startRef.current >= timeLimitSec * 1000
+          isTimeUp(timeLimitSec, performance.now() - startRef.current)
         ) {
           finishRef.current();
         }
@@ -112,8 +113,10 @@ export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText 
   const finish = useCallback(() => {
     if (doneRef.current) return;
     doneRef.current = true;
-    let durationMs = startRef.current ? performance.now() - startRef.current : 0;
-    if (timeLimitSec) durationMs = Math.min(durationMs, timeLimitSec * 1000);
+    const durationMs = runDurationMs(
+      startRef.current !== null ? performance.now() - startRef.current : 0,
+      timeLimitSec
+    );
     // WPM/accuracy are computed once, by the backend (`record_typing`).
     onComplete({
       durationMs,
@@ -152,6 +155,17 @@ export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText 
       if (key.length !== 1) return;
       e.preventDefault();
 
+      // The 250ms poll can lag; a key after the deadline ends the run instead of counting.
+      if (
+        timeLimitSec &&
+        startRef.current !== null &&
+        isTimeUp(timeLimitSec, performance.now() - startRef.current)
+      ) {
+        e.preventDefault();
+        finish();
+        return;
+      }
+
       if (startRef.current === null) {
         startRef.current = performance.now();
         setStarted(true);
@@ -177,7 +191,7 @@ export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText 
         playShake();
       }
     },
-    [chars, pos, finish, playShake, reset]
+    [chars, pos, finish, playShake, reset, timeLimitSec, getMoreText]
   );
 
   const progress = chars.length > 0 ? Math.round((pos / chars.length) * 100) : 0;
@@ -197,14 +211,9 @@ export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText 
           {timeLimitSec ? (
             <span>
               <span style={{ color: "var(--text-primary)" }}>
-                {Math.max(
-                  0,
-                  Math.ceil(
-                    timeLimitSec -
-                      (started && startRef.current !== null
-                        ? (performance.now() - startRef.current) / 1000
-                        : 0)
-                  )
+                {remainingSec(
+                  timeLimitSec,
+                  started && startRef.current !== null ? performance.now() - startRef.current : 0
                 )}
               </span>{" "}
               s

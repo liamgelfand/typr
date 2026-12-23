@@ -100,6 +100,12 @@ export function Practice() {
     async (res: TypingRunResult) => {
       // Timed runs report the text actually typed (the line grows as you go).
       const typed = res.target ?? text;
+      // Nothing was typed correctly (e.g. a timed run of only wrong keys):
+      // there is nothing to score or save, so just start over.
+      if (res.keystrokes <= 0 || typed.length === 0) {
+        setRound((r) => r + 1);
+        return;
+      }
       const stats = await api.recordTyping({
         kind: "practice",
         target: typed,
