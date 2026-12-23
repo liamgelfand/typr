@@ -15,6 +15,8 @@ export interface TypingRunResult {
   errors: number;
   /** Every wrong keystroke, for the backend's corrections. */
   misses: TypingMiss[];
+  /** Timed runs only: the text actually typed (the target grows as you go). */
+  target?: string;
 }
 
 interface Props {
@@ -22,6 +24,10 @@ interface Props {
   onComplete: (result: TypingRunResult) => void;
   /** Shown above the typing area, e.g. "Focus: th". */
   label?: string;
+  /** Timed mode: end the run this many seconds after the first keystroke. */
+  timeLimitSec?: number;
+  /** Timed mode: more words to append as the line runs out. */
+  getMoreText?: () => string;
 }
 
 /**
@@ -30,8 +36,10 @@ interface Props {
  * you must press the correct key to move on (backspace is ignored). Focus stays
  * on the box the whole time so you never have to click again mid-line.
  */
-export function TypingTest({ text, onComplete, label }: Props) {
-  const chars = useMemo(() => Array.from(text), [text]);
+export function TypingTest({ text, onComplete, label, timeLimitSec, getMoreText }: Props) {
+  // Timed mode appends words to the target as the user approaches its end.
+  const [extra, setExtra] = useState("");
+  const chars = useMemo(() => Array.from(text + extra), [text, extra]);
 
   const [pos, setPos] = useState(0);
   const [wrong, setWrong] = useState(false);
@@ -47,6 +55,7 @@ export function TypingTest({ text, onComplete, label }: Props) {
   const erroredRef = useRef(new Set<number>());
   const composingRef = useRef(false);
   const doneRef = useRef(false);
+  const finishRef = useRef<() => void>(() => {});
   const surfaceRef = useRef<HTMLDivElement>(null);
 
   const reset = useCallback(() => {
@@ -54,6 +63,7 @@ export function TypingTest({ text, onComplete, label }: Props) {
     setWrong(false);
     setLiveErrors(0);
     setStarted(false);
+    setExtra("");
     startRef.current = null;
     keystrokesRef.current = 0;
     missesRef.current = [];
@@ -71,10 +81,19 @@ export function TypingTest({ text, onComplete, label }: Props) {
     if (!started) return;
     const id = window.setInterval(() => {
       if (doneRef.current) window.clearInterval(id);
-      else setTick((t) => t + 1);
+      else {
+        setTick((t) => t + 1);
+        if (
+          timeLimitSec &&
+          startRef.current !== null &&
+          performance.now() - startRef.current >= timeLimitSec * 1000
+        ) {
+          finishRef.current();
+        }
+      }
     }, 250);
     return () => window.clearInterval(id);
-  }, [started]);
+  }, [started, timeLimitSec]);
 
   /** Replay the shake CSS without remounting the surface (remounting drops focus). */
   const playShake = useCallback(() => {
@@ -85,18 +104,32 @@ export function TypingTest({ text, onComplete, label }: Props) {
     el.classList.add("animate-shake");
   }, []);
 
+  const posRef = useRef(0);
+  posRef.current = pos;
+  const charsRef = useRef(chars);
+  charsRef.current = chars;
+
   const finish = useCallback(() => {
     if (doneRef.current) return;
     doneRef.current = true;
-    const durationMs = startRef.current ? performance.now() - startRef.current : 0;
+    let durationMs = startRef.current ? performance.now() - startRef.current : 0;
+    if (timeLimitSec) durationMs = Math.min(durationMs, timeLimitSec * 1000);
     // WPM/accuracy are computed once, by the backend (`record_typing`).
     onComplete({
       durationMs,
       keystrokes: keystrokesRef.current,
       errors: erroredRef.current.size,
       misses: missesRef.current,
+      ...(timeLimitSec ? { target: charsRef.current.slice(0, posRef.current).join("") } : {}),
     });
-  }, [onComplete]);
+  }, [onComplete, timeLimitSec]);
+
+  finishRef.current = finish;
+
+  useEffect(() => {
+    if (!getMoreText || pos < chars.length - 40) return;
+    setExtra((e) => `${e} ${getMoreText()}`);
+  }, [pos, chars.length, getMoreText]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -130,7 +163,7 @@ export function TypingTest({ text, onComplete, label }: Props) {
         const next = pos + 1;
         setWrong(false);
         setPos(next);
-        if (next >= chars.length) finish();
+        if (next >= chars.length && !getMoreText) finish();
       } else {
         missesRef.current.push({
           prev: pos > 0 ? chars[pos - 1] : null,
@@ -161,6 +194,22 @@ export function TypingTest({ text, onComplete, label }: Props) {
           {label ?? "Type the text below"}
         </span>
         <div className="flex items-center gap-4 font-mono">
+          {timeLimitSec ? (
+            <span>
+              <span style={{ color: "var(--text-primary)" }}>
+                {Math.max(
+                  0,
+                  Math.ceil(
+                    timeLimitSec -
+                      (started && startRef.current !== null
+                        ? (performance.now() - startRef.current) / 1000
+                        : 0)
+                  )
+                )}
+              </span>{" "}
+              s
+            </span>
+          ) : null}
           <span>
             <span style={{ color: "var(--text-primary)" }}>{liveWpm}</span> wpm
           </span>

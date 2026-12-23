@@ -1,16 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { PROGRESS_EVENT } from "../components/DailyGoal";
 import { PracticeVsDrills } from "../components/PracticeVsDrills";
 import { RoundReview } from "../components/RoundReview";
 import { TypingTest, type TypingRunResult } from "../components/TypingTest";
 import {
   generatePracticeText,
   PRACTICE_MODES,
+  TIMED_DURATIONS,
   type PracticeMode,
 } from "../drill-engine";
 import type { TypingStats, WeakBigram } from "../types";
 
 const MODE_KEY = "typr.practiceMode";
+const TIMED_KEY = "typr.timedSeconds";
+
+function loadTimed(): number {
+  try {
+    const v = Number(localStorage.getItem(TIMED_KEY));
+    if ((TIMED_DURATIONS as readonly number[]).includes(v)) return v;
+  } catch {
+    // localStorage unavailable; fall back to the default.
+  }
+  return 30;
+}
 
 function loadMode(): PracticeMode {
   try {
@@ -31,6 +44,7 @@ interface Round {
 export function Practice() {
   const [mode, setMode] = useState<PracticeMode>(loadMode);
   const modeRef = useRef(mode);
+  const [timedSec, setTimedSec] = useState(loadTimed);
   const [text, setText] = useState(() => generatePracticeText([], 14, mode));
   const [round, setRound] = useState(0);
   // The just-completed line, kept on screen until the user starts the next one.
@@ -53,6 +67,22 @@ export function Practice() {
     setRound((r) => r + 1);
   }, []);
 
+  const getMoreText = useCallback(
+    () => generatePracticeText(weakRef.current, 8, "words"),
+    []
+  );
+
+  const changeTimed = useCallback((s: number) => {
+    setTimedSec(s);
+    try {
+      localStorage.setItem(TIMED_KEY, String(s));
+    } catch {
+      // Persistence is best-effort.
+    }
+    setReview(null);
+    setRound((r) => r + 1);
+  }, []);
+
   const changeMode = useCallback((m: PracticeMode) => {
     modeRef.current = m;
     setMode(m);
@@ -68,20 +98,24 @@ export function Practice() {
 
   const onComplete = useCallback(
     async (res: TypingRunResult) => {
+      // Timed runs report the text actually typed (the line grows as you go).
+      const typed = res.target ?? text;
       const stats = await api.recordTyping({
         kind: "practice",
-        target: text,
+        target: typed,
         duration_ms: res.durationMs,
         keystrokes: res.keystrokes,
         misses: res.misses,
+        mode,
       });
-      const completed: Round = { text, result: res, stats };
+      const completed: Round = { text: typed, result: res, stats };
+      window.dispatchEvent(new Event(PROGRESS_EVENT));
       setReview(completed);
       setHistory((h) => [...h, completed].slice(-20));
       // Refresh the profile so the next text targets current weak spots.
       api.getErrorProfile().then((p) => (weakRef.current = p.weak_bigrams));
     },
-    [text]
+    [text, mode]
   );
 
   const latest = history[history.length - 1] ?? null;
@@ -118,6 +152,27 @@ export function Practice() {
         ))}
       </div>
 
+      {mode === "timed" && (
+        <div className="mb-5 flex flex-wrap items-center gap-2" role="group" aria-label="Time limit">
+          <span className="text-xs" style={{ color: "var(--text-muted)" }}>Time</span>
+          {TIMED_DURATIONS.map((s) => (
+            <button
+              key={s}
+              onClick={() => changeTimed(s)}
+              aria-pressed={timedSec === s}
+              className="rounded-lg border px-3 py-1 text-xs font-medium transition hover:opacity-90"
+              style={{
+                borderColor: timedSec === s ? "var(--accent-border)" : "var(--border)",
+                background: timedSec === s ? "var(--accent-bg)" : "transparent",
+                color: timedSec === s ? "var(--accent)" : "var(--text-secondary)",
+              }}
+            >
+              {s}s
+            </button>
+          ))}
+        </div>
+      )}
+
       {latest && (
         <ScoreBar latest={latest.stats} prev={prev?.stats ?? null} round={history.length} />
       )}
@@ -142,10 +197,12 @@ export function Practice() {
         </div>
       ) : (
         <TypingTest
-          key={round}
+          key={`${round}-${timedSec}`}
           text={text}
           onComplete={onComplete}
-          label="Practice line"
+          label={mode === "timed" ? `Timed test · ${timedSec}s` : mode === "quote" ? "Quote" : "Practice line"}
+          timeLimitSec={mode === "timed" ? timedSec : undefined}
+          getMoreText={mode === "timed" ? getMoreText : undefined}
         />
       )}
     </div>

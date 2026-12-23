@@ -241,6 +241,10 @@ pub fn run() {
             commands::get_event_count,
             commands::get_store_raw_events,
             commands::set_store_raw_events,
+            commands::get_setting,
+            commands::set_setting,
+            commands::get_daily_progress,
+            commands::export_csv,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

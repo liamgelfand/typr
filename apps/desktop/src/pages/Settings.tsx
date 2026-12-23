@@ -1,7 +1,26 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useTheme } from "../ThemeContext";
-import type { CaptureStatus } from "../types";
+import { PROGRESS_EVENT } from "../components/DailyGoal";
+import type { CaptureStatus, CsvKind } from "../types";
+
+const GOAL_KEY = "daily_goal_minutes";
+const CSV_EXPORTS: { kind: CsvKind; label: string }[] = [
+  { kind: "bigram_stats", label: "Bigram stats" },
+  { kind: "corrections", label: "Corrections" },
+  { kind: "sessions", label: "Sessions" },
+];
+
+function downloadFile(name: string, content: string, type: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 export function Settings() {
   const { theme, toggle: toggleTheme } = useTheme();
@@ -11,12 +30,26 @@ export function Settings() {
   const [exportJson, setExportJson] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [storeRaw, setStoreRaw] = useState(false);
+  const [goal, setGoal] = useState("10");
 
   useEffect(() => {
     api.getCaptureStatus().then(setCapture);
     api.getBlocklist().then(setBlocklist);
     api.getStoreRawEvents().then(setStoreRaw);
+    api.getSetting(GOAL_KEY).then((v) => v && setGoal(v));
   }, []);
+
+  async function saveGoal(raw: string) {
+    const m = Math.min(600, Math.max(1, Math.round(Number(raw)) || 10));
+    setGoal(String(m));
+    await api.setSetting(GOAL_KEY, String(m));
+    window.dispatchEvent(new Event(PROGRESS_EVENT));
+  }
+
+  async function handleDownloadCsv(kind: CsvKind) {
+    const csv = await api.exportCsv(kind);
+    downloadFile(`typr-${kind}-${new Date().toISOString().slice(0, 10)}.csv`, csv, "text/csv");
+  }
 
   async function toggleStoreRaw() {
     await api.setStoreRawEvents(!storeRaw);
@@ -119,6 +152,29 @@ export function Settings() {
               </>
             )}
           </button>
+        </div>
+      </Section>
+
+      <Section title="Daily goal">
+        <div className="flex items-center justify-between gap-4">
+          <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
+            Minutes of practice and drills per day. Your streak counts every day
+            you practice.
+          </p>
+          <label className="flex shrink-0 items-center gap-2 text-sm">
+            <input
+              type="number"
+              min={1}
+              max={600}
+              value={goal}
+              onChange={(e) => setGoal(e.target.value)}
+              onBlur={(e) => saveGoal(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+              aria-label="Daily goal in minutes"
+              className="w-20 rounded-lg border border-white/10 bg-transparent px-2 py-1.5 text-right"
+            />
+            min
+          </label>
         </div>
       </Section>
 
@@ -229,6 +285,20 @@ export function Settings() {
           >
             Delete all data
           </button>
+        </div>
+        <p className="mb-2 mt-4 text-xs" style={{ color: "var(--text-muted)" }}>
+          Or as spreadsheet-friendly CSV, one file per table:
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {CSV_EXPORTS.map(({ kind, label }) => (
+            <button
+              key={kind}
+              onClick={() => handleDownloadCsv(kind)}
+              className="rounded-xl border border-white/10 px-4 py-2 text-sm transition hover:bg-white/5"
+            >
+              {label} .csv
+            </button>
+          ))}
         </div>
         {exportJson && (
           <pre className="mt-3 max-h-48 overflow-auto rounded-xl bg-slate-950/70 p-3 text-xs text-slate-400">

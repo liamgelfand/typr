@@ -80,6 +80,18 @@ pub fn end_session(conn: &Connection, id: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Like `end_session`, but backdates `started_at` so the session spans the
+/// real time spent typing (`duration_secs`). Practice sessions are recorded
+/// only once finished, so this is what makes practiced minutes meaningful.
+pub fn end_session_after(conn: &Connection, id: &str, duration_secs: i64) -> Result<(), DbError> {
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "UPDATE sessions SET ended_at = ?1, started_at = ?1 - ?2 WHERE id = ?3",
+        params![now, duration_secs.max(0), id],
+    )?;
+    Ok(())
+}
+
 pub fn insert_events_batch(conn: &Connection, events: &[KeyEvent]) -> Result<(), DbError> {
     if events.is_empty() {
         return Ok(());
@@ -511,6 +523,147 @@ pub fn export_all_json(conn: &Connection) -> Result<String, DbError> {
         "exported_at": chrono::Utc::now().timestamp(),
     });
     Ok(serde_json::to_string_pretty(&export)?)
+}
+
+pub const DAILY_GOAL_MINUTES: &str = "daily_goal_minutes";
+pub const DEFAULT_DAILY_GOAL_MINUTES: i64 = 10;
+const SECS_PER_DAY: i64 = 86_400;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyProgress {
+    pub goal_minutes: i64,
+    pub today_minutes: f64,
+    pub current_streak: i64,
+    pub best_streak: i64,
+}
+
+/// Current and best run of consecutive days. `days` are day numbers (any
+/// order, duplicates allowed). The current streak is still alive if the most
+/// recent practice day is yesterday, so it doesn't reset until a day is missed.
+pub fn compute_streaks(days: &[i64], today: i64) -> (i64, i64) {
+    let mut d: Vec<i64> = days.to_vec();
+    d.sort_unstable();
+    d.dedup();
+    let mut best = 0;
+    let mut run = 0;
+    let mut prev: Option<i64> = None;
+    for &day in &d {
+        run = if prev == Some(day - 1) { run + 1 } else { 1 };
+        best = best.max(run);
+        prev = Some(day);
+    }
+    let current = match prev {
+        Some(last) if last >= today - 1 => {
+            // `run` is the streak ending at the last practice day.
+            run
+        }
+        _ => 0,
+    };
+    (current, best)
+}
+
+/// Practiced minutes today plus streaks, from practice/drill sessions only
+/// (passive capture sessions don't count). Days are local days, via
+/// `tz_offset_secs` (seconds east of UTC).
+pub fn get_daily_progress(
+    conn: &Connection,
+    now: i64,
+    tz_offset_secs: i64,
+) -> Result<DailyProgress, DbError> {
+    let goal_minutes = get_setting(conn, DAILY_GOAL_MINUTES)?
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|g| *g > 0)
+        .unwrap_or(DEFAULT_DAILY_GOAL_MINUTES);
+    let today = (now + tz_offset_secs).div_euclid(SECS_PER_DAY);
+
+    let mut stmt = conn.prepare(
+        "SELECT (started_at + ?1) / 86400 - ((started_at + ?1) % 86400 < 0) AS day,
+                SUM(MAX(COALESCE(ended_at, started_at) - started_at, 0))
+         FROM sessions
+         WHERE session_type IN ('practice', 'drill')
+         GROUP BY day",
+    )?;
+    let rows = stmt.query_map([tz_offset_secs], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut days = Vec::new();
+    let mut today_secs = 0;
+    for r in rows {
+        let (day, secs) = r?;
+        if day == today {
+            today_secs = secs;
+        }
+        days.push(day);
+    }
+    let (current_streak, best_streak) = compute_streaks(&days, today);
+    Ok(DailyProgress {
+        goal_minutes,
+        today_minutes: today_secs as f64 / 60.0,
+        current_streak,
+        best_streak,
+    })
+}
+
+/// Quote one CSV field (RFC 4180): wrap in quotes and double embedded quotes
+/// when it contains a comma, quote, or line break. Fields starting with
+/// `= + - @` (or tab/CR) get a leading `'` so spreadsheets don't run them as
+/// formulas (typed bigrams like `=a` are plausible here).
+pub fn csv_escape(field: &str) -> String {
+    let mut f = std::borrow::Cow::Borrowed(field);
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        f = format!("'{field}").into();
+    }
+    if f.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", f.replace('"', "\"\""))
+    } else {
+        f.into_owned()
+    }
+}
+
+fn csv_value(v: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(t) => csv_escape(&String::from_utf8_lossy(t)),
+        ValueRef::Blob(_) => String::new(),
+    }
+}
+
+/// Which table to export as CSV.
+pub fn export_csv(conn: &Connection, kind: &str) -> Result<String, DbError> {
+    let (header, sql) = match kind {
+        "bigram_stats" => (
+            "bigram,error_count,attempt_count,delay_p50_ms,delay_p95_ms,updated_at",
+            "SELECT bigram, error_count, attempt_count, delay_p50_ms, delay_p95_ms, updated_at
+             FROM bigram_stats ORDER BY bigram",
+        ),
+        "corrections" => (
+            "id,session_id,typed_bigram,intended_bigram,confidence,source,created_at",
+            "SELECT id, session_id, typed_bigram, intended_bigram, confidence, source, created_at
+             FROM corrections ORDER BY id",
+        ),
+        "sessions" => (
+            "id,started_at,ended_at,session_type,key_count",
+            "SELECT id, started_at, ended_at, session_type, key_count
+             FROM sessions ORDER BY started_at",
+        ),
+        other => return Err(DbError::Other(format!("unknown CSV export: {other}"))),
+    };
+    let mut out = String::from(header);
+    out.push('\n');
+    let mut stmt = conn.prepare(sql)?;
+    let cols = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let fields: Vec<String> = (0..cols)
+            .map(|i| row.get_ref(i).map(csv_value))
+            .collect::<Result<_, _>>()?;
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 pub fn delete_all_user_data(conn: &Connection) -> Result<(), DbError> {
@@ -1020,6 +1173,94 @@ mod tests {
         assert_eq!(spaced, 0);
         upsert_bigram_stat(c, "th", 0, 1, Some(42.0)).unwrap();
         assert_eq!(stat(c, "th").delay_p50_ms, Some(42.0));
+    }
+
+    #[test]
+    fn streaks() {
+        assert_eq!(compute_streaks(&[], 10), (0, 0));
+        assert_eq!(compute_streaks(&[10, 9, 8, 5, 4], 10), (3, 3));
+        // Today not yet practiced: yesterday keeps the streak alive.
+        assert_eq!(compute_streaks(&[9, 8, 8], 10), (2, 2));
+        // A missed day resets the current streak but keeps the best.
+        assert_eq!(compute_streaks(&[1, 2, 3, 4, 8], 10), (0, 4));
+        assert_eq!(compute_streaks(&[1, 2, 3, 4, 9], 10), (1, 4));
+    }
+
+    #[test]
+    fn daily_progress_counts_only_practice_sessions() {
+        let (_d, db) = open();
+        let c = db.conn();
+        let now = 1_700_000_000_i64; // arbitrary instant
+        let today_start = now - now.rem_euclid(SECS_PER_DAY);
+        let ins = |id: &str, start: i64, secs: i64, kind: &str| {
+            c.execute(
+                "INSERT INTO sessions (id, started_at, ended_at, session_type) VALUES (?1, ?2, ?3, ?4)",
+                params![id, start, start + secs, kind],
+            )
+            .unwrap();
+        };
+        ins("a", today_start + 10, 120, "practice");
+        ins("b", today_start + 500, 180, "drill");
+        ins("p", today_start + 900, 3600, "passive");
+        ins("y", today_start - 100, 60, "practice");
+        let p = get_daily_progress(c, now, 0).unwrap();
+        assert_eq!(p.goal_minutes, DEFAULT_DAILY_GOAL_MINUTES);
+        assert!((p.today_minutes - 5.0).abs() < 1e-9);
+        assert_eq!((p.current_streak, p.best_streak), (2, 2));
+
+        set_setting(c, DAILY_GOAL_MINUTES, "25").unwrap();
+        assert_eq!(get_daily_progress(c, now, 0).unwrap().goal_minutes, 25);
+
+        // A timezone offset can move a session onto a different local day.
+        let shifted = get_daily_progress(c, now, 86_000).unwrap();
+        assert_ne!(shifted.today_minutes, p.today_minutes);
+    }
+
+    #[test]
+    fn end_session_after_backdates_start() {
+        let (_d, db) = open();
+        let c = db.conn();
+        create_session(c, "s", "practice").unwrap();
+        end_session_after(c, "s", 90).unwrap();
+        let (s, e): (i64, i64) = c
+            .query_row("SELECT started_at, ended_at FROM sessions WHERE id='s'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(e - s, 90);
+    }
+
+    #[test]
+    fn csv_escaping() {
+        assert_eq!(csv_escape("th"), "th");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_escape("l1
+l2"), "\"l1
+l2\"");
+        assert_eq!(csv_escape("=cmd"), "'=cmd");
+        assert_eq!(csv_escape("-1,2"), "\"'-1,2\"");
+        assert_eq!(csv_escape(""), "");
+    }
+
+    #[test]
+    fn csv_export_rows() {
+        let (_d, db) = open();
+        let c = db.conn();
+        upsert_bigram_stat(c, "th", 1, 2, None).unwrap();
+        upsert_bigram_stat(c, "a,", 0, 1, None).unwrap();
+        let csv = export_csv(c, "bigram_stats").unwrap();
+        let mut lines = csv.split("\n");
+        assert_eq!(
+            lines.next().unwrap(),
+            "bigram,error_count,attempt_count,delay_p50_ms,delay_p95_ms,updated_at"
+        );
+        assert!(csv.contains("\nth,1,2,,,"));
+        assert!(csv.contains("\"a,\",0,1"));
+        assert!(csv.ends_with('\n'));
+        assert!(export_csv(c, "corrections").unwrap().starts_with("id,session_id"));
+        assert!(export_csv(c, "sessions").unwrap().starts_with("id,started_at"));
+        assert!(export_csv(c, "events").is_err());
     }
 
     fn run(session: &str, started_at: i64, wpm: f64, accuracy: f64) -> RunRecord {

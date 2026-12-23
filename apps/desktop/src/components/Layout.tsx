@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { api } from "../api";
 import type { CaptureStatus } from "../types";
+import { DailyGoal } from "./DailyGoal";
 
 const nav = [
   { to: "/", label: "Dashboard", icon: IconGrid },
@@ -73,11 +74,13 @@ export function Layout() {
           ))}
         </nav>
 
+        <div className="mt-auto" />
+        <DailyGoal />
         <button
           onClick={togglePause}
           disabled={!capture?.running}
           title={capture?.running ? "Toggle capture pause" : "Capture is off"}
-          className="mt-auto flex items-center justify-between rounded-xl border px-3 py-2.5 text-left text-xs transition hover:bg-white/5 disabled:cursor-default disabled:hover:bg-transparent"
+          className="flex items-center justify-between rounded-xl border px-3 py-2.5 text-left text-xs transition hover:bg-white/5 disabled:cursor-default disabled:hover:bg-transparent"
           style={{ borderColor: "var(--border)", color: "var(--text-muted)" }}
         >
           <span className="flex items-center gap-2">

@@ -185,3 +185,12 @@ describe("drill grading", () => {
     expect(drillQuality("cat", "th", [], 97, 1)).toBe(4);
   });
 });
+
+describe("quote mode", () => {
+  it("returns a bundled, plain-ASCII quote", async () => {
+    const { QUOTES } = await import("./quotes");
+    expect(QUOTES.length).toBeGreaterThanOrEqual(50);
+    for (const q of QUOTES) expect(/^[\x20-\x7e]+$/.test(q)).toBe(true);
+    expect(QUOTES).toContain(generatePracticeText([], 14, "quote"));
+  });
+});
